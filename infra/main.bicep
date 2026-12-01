@@ -1,0 +1,45 @@
+targetScope = 'subscription'
+
+@minLength(1)
+@maxLength(64)
+@description('Name of the azd environment, used to name resources.')
+param environmentName string
+
+@minLength(1)
+@description('Azure region for all resources.')
+param location string
+
+@description('VM size for the AKS node pool.')
+param nodeVmSize string = 'Standard_D2s_v5'
+
+@description('Number of AKS nodes.')
+param nodeCount int = 2
+
+var tags = { 'azd-env-name': environmentName }
+var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
+
+resource rg 'Microsoft.Resources/resourceGroups@2024-03-01' = {
+  name: 'rg-${environmentName}'
+  location: location
+  tags: tags
+}
+
+module resources 'resources.bicep' = {
+  name: 'resources'
+  scope: rg
+  params: {
+    location: location
+    tags: tags
+    resourceToken: resourceToken
+    nodeVmSize: nodeVmSize
+    nodeCount: nodeCount
+  }
+}
+
+output AZURE_LOCATION string = location
+output RESOURCE_GROUP string = rg.name
+output AZURE_AKS_CLUSTER_NAME string = resources.outputs.aksName
+output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.acrLoginServer
+output APPLICATIONINSIGHTS_CONNECTION_STRING string = resources.outputs.appInsightsConnectionString
+output APPLICATIONINSIGHTS_NAME string = resources.outputs.appInsightsName
+output LOG_ANALYTICS_WORKSPACE_NAME string = resources.outputs.logAnalyticsName

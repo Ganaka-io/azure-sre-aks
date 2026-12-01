@@ -1,0 +1,30 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
+name: azure-sre-aks-demo
+services:
+  catalog:
+    project: ./src/catalog
+    language: py
+    host: aks
+    docker:
+      remoteBuild: true
+    k8s:
+      namespace: contoso
+      deploymentPath: manifests
+  orders:
+    project: ./src/orders
+    language: py
+    host: aks
+    docker:
+      remoteBuild: true
+    k8s:
+      namespace: contoso
+      deploymentPath: manifests
+  frontend:
+    project: ./src/frontend
+    language: py
+    host: aks
+    docker:
+      remoteBuild: true
+    k8s:
+      namespace: contoso
+      deploymentPath: manifests

@@ -1,0 +1,279 @@
+param location string
+param tags object
+param resourceToken string
+param nodeVmSize string
+param nodeCount int
+
+var appNamespace = 'contoso'
+var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+
+resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: 'log-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    sku: { name: 'PerGB2018' }
+    retentionInDays: 30
+  }
+}
+
+resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
+  name: 'appi-${resourceToken}'
+  location: location
+  tags: tags
+  kind: 'web'
+  properties: {
+    Application_Type: 'web'
+    WorkspaceResourceId: logAnalytics.id
+  }
+}
+
+resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
+  name: 'cr${resourceToken}'
+  location: location
+  tags: tags
+  sku: { name: 'Basic' }
+  properties: {
+    adminUserEnabled: false
+  }
+}
+
+resource aks 'Microsoft.ContainerService/managedClusters@2024-02-01' = {
+  name: 'aks-${resourceToken}'
+  location: location
+  tags: tags
+  identity: { type: 'SystemAssigned' }
+  sku: {
+    name: 'Base'
+    tier: 'Free'
+  }
+  properties: {
+    dnsPrefix: 'aks-${resourceToken}'
+    agentPoolProfiles: [
+      {
+        name: 'system'
+        mode: 'System'
+        count: nodeCount
+        vmSize: nodeVmSize
+        osType: 'Linux'
+        osSKU: 'AzureLinux'
+        type: 'VirtualMachineScaleSets'
+      }
+    ]
+    networkProfile: {
+      networkPlugin: 'azure'
+      networkPluginMode: 'overlay'
+      loadBalancerSku: 'standard'
+    }
+    addonProfiles: {
+      omsagent: {
+        enabled: true
+        config: {
+          logAnalyticsWorkspaceResourceID: logAnalytics.id
+          useAADAuth: 'true'
+        }
+      }
+    }
+  }
+}
+
+resource acrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(acr.id, aks.id, acrPullRoleId)
+  scope: acr
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
+    principalId: aks.properties.identityProfile.kubeletidentity.objectId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// Container Insights: pod inventory, Kubernetes events and container logs into Log Analytics.
+resource containerInsightsDcr 'Microsoft.Insights/dataCollectionRules@2022-06-01' = {
+  name: 'MSCI-${location}-${aks.name}'
+  location: location
+  tags: tags
+  kind: 'Linux'
+  properties: {
+    dataSources: {
+      extensions: [
+        {
+          name: 'ContainerInsightsExtension'
+          extensionName: 'ContainerInsights'
+          streams: ['Microsoft-ContainerInsights-Group-Default']
+          extensionSettings: {
+            dataCollectionSettings: {
+              interval: '1m'
+              namespaceFilteringMode: 'Off'
+              enableContainerLogV2: true
+            }
+          }
+        }
+      ]
+    }
+    destinations: {
+      logAnalytics: [
+        {
+          name: 'ciworkspace'
+          workspaceResourceId: logAnalytics.id
+        }
+      ]
+    }
+    dataFlows: [
+      {
+        streams: ['Microsoft-ContainerInsights-Group-Default']
+        destinations: ['ciworkspace']
+      }
+    ]
+  }
+}
+
+resource containerInsightsDcra 'Microsoft.Insights/dataCollectionRuleAssociations@2022-06-01' = {
+  name: 'ContainerInsightsExtension'
+  scope: aks
+  properties: {
+    dataCollectionRuleId: containerInsightsDcr.id
+  }
+}
+
+// Kubernetes audit logs let the agent see who ran kubectl changes.
+resource aksDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'send-to-log-analytics'
+  scope: aks
+  properties: {
+    workspaceId: logAnalytics.id
+    logAnalyticsDestinationType: 'Dedicated'
+    logs: [
+      { category: 'kube-audit-admin', enabled: true }
+      { category: 'kube-controller-manager', enabled: true }
+      { category: 'kube-scheduler', enabled: true }
+    ]
+  }
+}
+
+var metricAlerts = [
+  {
+    name: 'failed-requests'
+    description: 'Contoso Orders: more than 10 failed requests in 5 minutes'
+    scope: appInsights.id
+    namespace: 'microsoft.insights/components'
+    metric: 'requests/failed'
+    aggregation: 'Count'
+    operator: 'GreaterThan'
+    threshold: 10
+    severity: 1
+    dimensions: []
+  }
+  {
+    name: 'slow-requests'
+    description: 'Contoso Orders: average request duration above 2 seconds'
+    scope: appInsights.id
+    namespace: 'microsoft.insights/components'
+    metric: 'requests/duration'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 2000
+    severity: 2
+    dimensions: []
+  }
+  {
+    name: 'pods-not-running'
+    description: 'Pods in the ${appNamespace} namespace are Pending or Failed'
+    scope: aks.id
+    namespace: 'Microsoft.ContainerService/managedClusters'
+    metric: 'kube_pod_status_phase'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 0
+    severity: 2
+    dimensions: [
+      { name: 'phase', operator: 'Include', values: ['Pending', 'Failed'] }
+      { name: 'namespace', operator: 'Include', values: [appNamespace] }
+    ]
+  }
+]
+
+resource metricAlertRules 'Microsoft.Insights/metricAlerts@2018-03-01' = [
+  for alert in metricAlerts: {
+    name: 'alert-${alert.name}-${resourceToken}'
+    location: 'global'
+    tags: tags
+    properties: {
+      description: alert.description
+      severity: alert.severity
+      enabled: true
+      scopes: [alert.scope]
+      evaluationFrequency: 'PT1M'
+      windowSize: 'PT5M'
+      autoMitigate: true
+      targetResourceType: alert.namespace
+      criteria: {
+        'odata.type': 'Microsoft.Azure.Monitor.SingleResourceMultipleMetricCriteria'
+        allOf: [
+          {
+            criterionType: 'StaticThresholdCriterion'
+            name: alert.metric
+            metricName: alert.metric
+            metricNamespace: alert.namespace
+            operator: alert.operator
+            threshold: alert.threshold
+            timeAggregation: alert.aggregation
+            dimensions: alert.dimensions
+          }
+        ]
+      }
+    }
+  }
+]
+
+var logAlerts = [
+  {
+    name: 'pod-crashloop'
+    description: 'Containers in ${appNamespace} are in CrashLoopBackOff or cannot pull their image'
+    severity: 1
+    query: 'KubePodInventory | where Namespace == "${appNamespace}" | where ContainerStatusReason in ("CrashLoopBackOff", "ImagePullBackOff", "ErrImagePull", "CreateContainerConfigError") | summarize by Name, ContainerName, ContainerStatusReason'
+  }
+  {
+    name: 'pod-oomkilled'
+    description: 'Containers in ${appNamespace} were OOMKilled'
+    severity: 2
+    query: 'KubePodInventory | where Namespace == "${appNamespace}" | where ContainerLastStatus has "OOMKilled" | summarize by Name, ContainerName'
+  }
+]
+
+resource logAlertRules 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = [
+  for alert in logAlerts: {
+    name: 'alert-${alert.name}-${resourceToken}'
+    location: location
+    tags: tags
+    properties: {
+      displayName: 'alert-${alert.name}-${resourceToken}'
+      description: alert.description
+      severity: alert.severity
+      enabled: true
+      scopes: [logAnalytics.id]
+      evaluationFrequency: 'PT5M'
+      windowSize: 'PT10M'
+      autoMitigate: true
+      criteria: {
+        allOf: [
+          {
+            query: alert.query
+            timeAggregation: 'Count'
+            operator: 'GreaterThan'
+            threshold: 0
+            failingPeriods: {
+              numberOfEvaluationPeriods: 1
+              minFailingPeriodsToAlert: 1
+            }
+          }
+        ]
+      }
+    }
+  }
+]
+
+output aksName string = aks.name
+output acrLoginServer string = acr.properties.loginServer
+output appInsightsConnectionString string = appInsights.properties.ConnectionString
+output appInsightsName string = appInsights.name
+output logAnalyticsName string = logAnalytics.name

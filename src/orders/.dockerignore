@@ -1,0 +1,3 @@
+manifests/
+__pycache__/
+.venv/
