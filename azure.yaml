@@ -1,5 +1,15 @@
 # yaml-language-server: $schema=https://raw.githubusercontent.com/Azure/azure-dev/main/schemas/v1.0/azure.yaml.json
 name: azure-sre-aks-demo
+hooks:
+  preup:
+    shell: sh
+    run: ./scripts/set-image-tag.sh
+  prepackage:
+    shell: sh
+    run: ./scripts/set-image-tag.sh
+  predeploy:
+    shell: sh
+    run: ./scripts/set-image-tag.sh
 services:
   catalog:
     project: ./src/catalog
@@ -7,6 +17,7 @@ services:
     host: aks
     docker:
       remoteBuild: true
+      tag: ${IMAGE_TAG}
     k8s:
       namespace: contoso
       deploymentPath: manifests
@@ -16,6 +27,7 @@ services:
     host: aks
     docker:
       remoteBuild: true
+      tag: ${IMAGE_TAG}
     k8s:
       namespace: contoso
       deploymentPath: manifests
@@ -25,6 +37,7 @@ services:
     host: aks
     docker:
       remoteBuild: true
+      tag: ${IMAGE_TAG}
     k8s:
       namespace: contoso
       deploymentPath: manifests

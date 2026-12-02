@@ -43,7 +43,7 @@ flowchart LR
 ## What you need
 
 - An Azure subscription where you are **Owner**, or **Contributor** plus **User Access Administrator**. The template creates role assignments.
-- `azd`, `az` and `kubectl`.
+- `azd`, `az`, `kubectl` and Git. The project must be in a Git repository with at least one commit.
 - The images are built in ACR (`remoteBuild: true`), so you don't need Docker running. If your subscription doesn't allow ACR Tasks, start Docker Desktop and remove the `docker: remoteBuild: true` lines from [azure.yaml](azure.yaml).
 - Optional: a GitHub repo containing this code, so the agent can link incidents to commits.
 
@@ -55,6 +55,8 @@ azd auth login
 azd env new sre-aks          # new environment, separate from the App Service demo
 azd up                       # provisions AKS + monitoring, builds images, applies manifests
 ```
+
+Image tags for all three services use the full Git commit ID. The azd hooks set `IMAGE_TAG` before `azd up`, `azd package`, or `azd deploy`; commit any changes under `src/catalog`, `src/orders`, and `src/frontend` before building. Redis uses its existing upstream image tag. Rebuilding the same commit reuses the same tag, so dependency or base-image changes can replace its contents without changing the tag.
 
 Check that everything is running and send baseline traffic for about 10 minutes:
 
