@@ -109,6 +109,7 @@ export KUBECONFIG=$TMPDIR/sre-aks-demo.kubeconfig
    AGENT_PID=<agent user-assigned identity principal id>
    RG_ID=$(az group show -n rg-sre-aks --query id -o tsv)
    AKS_ID=$(az aks show -g rg-sre-aks -n $(azd env get-value AZURE_AKS_CLUSTER_NAME) --query id -o tsv)
+   ACR_ID=$(az acr show -n $(azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT | cut -d. -f1) --query id -o tsv)
 
    # read: resources, metrics, logs
    for role in "Reader" "Monitoring Reader" "Log Analytics Reader"; do
@@ -117,7 +118,12 @@ export KUBECONFIG=$TMPDIR/sre-aks-demo.kubeconfig
    # kubectl access (local-account cluster, so this credential has full access inside the cluster)
    az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
      --role "Azure Kubernetes Service Cluster User Role" --scope $AKS_ID
+   # registry content: list repositories/tags to confirm a missing image tag (image-pull scenario)
+   az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
+     --role "AcrPull" --scope $ACR_ID
    ```
+
+   `AGENT_PID` is the **principal (object) ID**, not the client ID. To find it: `az resource list --resource-type Microsoft.App/agents --query "[].identity.userAssignedIdentities" -o json`. **Reader** on the resource group shows the registry resource but not its repositories or tags, so the agent also needs **AcrPull** to tell an `ImagePullBackOff` caused by a missing tag apart from an authentication or network problem. AcrPull is read-only: it can't push or delete images.
 
    Use **Contributor** on the resource group instead of Reader if you want the agent to apply fixes. Keep the response plan in **Review** mode so you approve each change.
 3. **Incidents** > **Connect an incident platform** > **Azure Monitor**.
