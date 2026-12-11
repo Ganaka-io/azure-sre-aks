@@ -9,7 +9,7 @@ if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
     configure_azure_monitor(logger_name="contoso")
 
 import requests
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 
 logger = logging.getLogger("contoso")
@@ -59,17 +59,33 @@ def create_order(order: dict = Body(...)):
     return _call("POST", f"{ORDERS_URL}/orders", json=order)
 
 
+@app.get("/api/reports/orders")
+def orders_report(prefix: str = Query(default="Demo", min_length=1, max_length=80)):
+    return _call("GET", f"{ORDERS_URL}/reports/orders", params={"prefix": prefix})
+
+
 @app.get("/", response_class=HTMLResponse)
 def index():
     return """<!doctype html>
 <html><head><title>Contoso Orders</title></head>
 <body style="font-family:sans-serif;max-width:720px;margin:40px auto">
 <h1>Contoso Orders</h1>
-<p>frontend &rarr; catalog / orders &rarr; redis, running on AKS.</p>
+<p>frontend &rarr; catalog / orders &rarr; Azure SQL + Redis cache, running on AKS.</p>
+<p><button onclick="loadReport()">Run order report</button> <span id="report"></span></p>
 <h2>Products</h2><ul id="products"></ul>
 <h2>Recent orders</h2><ul id="orders"></ul>
 <p id="status"></p>
 <script>
+async function loadReport() {
+  const status = document.getElementById("report");
+  status.textContent = "Running...";
+  try {
+    const response = await fetch("/api/reports/orders");
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const report = await response.json();
+    status.textContent = `${report.query_mode}: ${report.sql_statements} SQL statements, ${report.elapsed_ms} ms`;
+  } catch (e) { status.textContent = `Report failed: ${e.message}`; }
+}
 async function load() {
   const status = document.getElementById("status");
   try {

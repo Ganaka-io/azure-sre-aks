@@ -15,6 +15,9 @@ param nodeVmSize string = 'Standard_D2s_v5'
 @description('Number of AKS nodes.')
 param nodeCount int = 2
 
+@description('Microsoft Entra object ID of the operator who initializes the SQL schema.')
+param principalId string
+
 var tags = { 'azd-env-name': environmentName }
 var resourceToken = toLower(uniqueString(subscription().id, environmentName, location))
 
@@ -33,6 +36,7 @@ module resources 'resources.bicep' = {
     resourceToken: resourceToken
     nodeVmSize: nodeVmSize
     nodeCount: nodeCount
+    principalId: principalId
   }
 }
 
@@ -43,3 +47,8 @@ output AZURE_CONTAINER_REGISTRY_ENDPOINT string = resources.outputs.acrLoginServ
 output APPLICATIONINSIGHTS_CONNECTION_STRING string = resources.outputs.appInsightsConnectionString
 output APPLICATIONINSIGHTS_NAME string = resources.outputs.appInsightsName
 output LOG_ANALYTICS_WORKSPACE_NAME string = resources.outputs.logAnalyticsName
+output SQL_SERVER string = resources.outputs.sqlServerFqdn
+output SQL_SERVER_NAME string = resources.outputs.sqlServerName
+output SQL_DATABASE string = resources.outputs.sqlDatabaseName
+output ORDERS_IDENTITY_CLIENT_ID string = resources.outputs.ordersIdentityClientId
+output ORDERS_IDENTITY_PRINCIPAL_ID string = resources.outputs.ordersIdentityPrincipalId

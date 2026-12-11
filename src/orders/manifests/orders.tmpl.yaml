@@ -1,3 +1,20 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: orders
+  annotations:
+    azure.workload.identity/client-id: "{{.Env.ORDERS_IDENTITY_CLIENT_ID}}"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: orders-faults
+data:
+  slow-query: "false"
+  sql-blocking: "false"
+  pool-exhaustion: "false"
+  retry-storm: "false"
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -5,8 +22,8 @@ metadata:
   labels:
     app: orders
 spec:
-  replicas: 1
-  # Recreate so a bad rollout causes visible downtime in the demo.
+  replicas: 2
+  # Retained to demonstrate a bad rollout even with multiple replicas.
   strategy:
     type: Recreate
   selector:
@@ -16,7 +33,16 @@ spec:
     metadata:
       labels:
         app: orders
+        azure.workload.identity/use: "true"
     spec:
+      serviceAccountName: orders
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: orders
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -34,6 +60,10 @@ spec:
               value: redis
             - name: CATALOG_URL
               value: http://catalog
+            - name: SQL_SERVER
+              value: "{{.Env.SQL_SERVER}}"
+            - name: SQL_DATABASE
+              value: "{{.Env.SQL_DATABASE}}"
           resources:
             requests:
               cpu: 100m
@@ -56,11 +86,27 @@ spec:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
           volumeMounts:
+            - name: faults
+              mountPath: /etc/orders-faults
+              readOnly: true
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: faults
+          configMap:
+            name: orders-faults
         - name: tmp
           emptyDir: {}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: orders
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: orders
 ---
 apiVersion: v1
 kind: Service
