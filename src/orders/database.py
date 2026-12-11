@@ -13,6 +13,7 @@ from azure.identity import DefaultAzureCredential
 from opentelemetry import trace
 import pyodbc
 from sqlalchemy import create_engine, text
+from sqlalchemy.pool import NullPool
 
 logger = logging.getLogger("contoso")
 tracer = trace.get_tracer("contoso.orders.sql")
@@ -21,7 +22,7 @@ pyodbc.pooling = False
 credential = DefaultAzureCredential()
 
 
-def connect():
+def connect(query_timeout=8):
     token = credential.get_token("https://database.windows.net/.default").token.encode("utf-16-le")
     connection = pyodbc.connect(
         "Driver={ODBC Driver 18 for SQL Server};"
@@ -30,7 +31,7 @@ def connect():
         "Encrypt=yes;TrustServerCertificate=no;Connection Timeout=5;",
         attrs_before={SQL_COPT_SS_ACCESS_TOKEN: struct.pack(f"<I{len(token)}s", len(token), token)},
     )
-    connection.timeout = 8
+    connection.timeout = query_timeout
     return connection
 
 
@@ -134,6 +135,8 @@ def report(prefix):
 def initialize(client_id, seed_count):
     # Entra service principals/managed identities map to a SQL SID derived from the client (app) ID.
     sid = "0x" + uuid.UUID(client_id).bytes_le.hex()
+    # Bootstrap (DDL + bulk seed) must not inherit the 8s runtime query timeout.
+    engine = create_engine("mssql+pyodbc://", creator=lambda: connect(query_timeout=0), poolclass=NullPool)
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         conn.exec_driver_sql("ALTER DATABASE CURRENT SET QUERY_STORE = ON")
         conn.exec_driver_sql("ALTER DATABASE CURRENT SET QUERY_STORE (OPERATION_MODE = READ_WRITE)")
