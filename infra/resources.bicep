@@ -3,6 +3,7 @@ param tags object
 param resourceToken string
 param nodeVmSize string
 param nodeCount int
+param principalId string
 
 var appNamespace = 'contoso'
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
@@ -49,6 +50,14 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-02-01' = {
   }
   properties: {
     dnsPrefix: 'aks-${resourceToken}'
+    oidcIssuerProfile: {
+      enabled: true
+    }
+    securityProfile: {
+      workloadIdentity: {
+        enabled: true
+      }
+    }
     agentPoolProfiles: [
       {
         name: 'system'
@@ -74,6 +83,77 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-02-01' = {
         }
       }
     }
+  }
+}
+
+resource ordersIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-orders-${resourceToken}'
+  location: location
+  tags: tags
+}
+
+resource ordersFederation 'Microsoft.ManagedIdentity/userAssignedIdentities/federatedIdentityCredentials@2023-01-31' = {
+  parent: ordersIdentity
+  name: 'orders-aks'
+  properties: {
+    issuer: aks.properties.oidcIssuerProfile.issuerURL
+    subject: 'system:serviceaccount:${appNamespace}:orders'
+    audiences: ['api://AzureADTokenExchange']
+  }
+}
+
+resource sqlServer 'Microsoft.Sql/servers@2023-08-01' = {
+  name: 'sql-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    version: '12.0'
+    minimalTlsVersion: '1.2'
+    publicNetworkAccess: 'Enabled'
+    administrators: {
+      administratorType: 'ActiveDirectory'
+      azureADOnlyAuthentication: true
+      login: 'azd-schema-operator'
+      sid: principalId
+      tenantId: subscription().tenantId
+    }
+  }
+}
+
+// No broad Azure-services firewall rule: init-db.sh allows only AKS egress IPs.
+resource sqlDatabase 'Microsoft.Sql/servers/databases@2023-08-01' = {
+  parent: sqlServer
+  name: 'orders'
+  location: location
+  tags: tags
+  sku: {
+    name: 'S0'
+    tier: 'Standard'
+    capacity: 10
+  }
+  properties: {
+    maxSizeBytes: 2147483648
+    zoneRedundant: false
+    requestedBackupStorageRedundancy: 'Local'
+  }
+}
+
+resource sqlDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-preview' = {
+  name: 'sql-to-log-analytics'
+  scope: sqlDatabase
+  properties: {
+    workspaceId: logAnalytics.id
+    logs: [
+      { category: 'QueryStoreRuntimeStatistics', enabled: true }
+      { category: 'QueryStoreWaitStatistics', enabled: true }
+      { category: 'Errors', enabled: true }
+      { category: 'Timeouts', enabled: true }
+      { category: 'Blocks', enabled: true }
+      { category: 'Deadlocks', enabled: true }
+    ]
+    metrics: [
+      { category: 'AllMetrics', enabled: true }
+    ]
   }
 }
 
@@ -152,6 +232,30 @@ resource aksDiagnostics 'Microsoft.Insights/diagnosticSettings@2021-05-01-previe
 
 var metricAlerts = [
   {
+    name: 'sql-cpu'
+    description: 'Orders SQL CPU exceeds 80 percent; inspect Query Store before scaling'
+    scope: sqlDatabase.id
+    namespace: 'Microsoft.Sql/servers/databases'
+    metric: 'cpu_percent'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 80
+    severity: 2
+    dimensions: []
+  }
+  {
+    name: 'sql-workers'
+    description: 'Orders SQL worker utilization exceeds 80 percent'
+    scope: sqlDatabase.id
+    namespace: 'Microsoft.Sql/servers/databases'
+    metric: 'workers_percent'
+    aggregation: 'Average'
+    operator: 'GreaterThan'
+    threshold: 80
+    severity: 2
+    dimensions: []
+  }
+  {
     name: 'failed-requests'
     description: 'Contoso Orders: more than 10 failed requests in 5 minutes'
     scope: appInsights.id
@@ -227,6 +331,12 @@ resource metricAlertRules 'Microsoft.Insights/metricAlerts@2018-03-01' = [
 
 var logAlerts = [
   {
+    name: 'orders-dependency-errors'
+    description: 'Repeated SQL failures or catalog retry amplification in orders'
+    severity: 2
+    query: 'ContainerLogV2 | where PodNamespace == "${appNamespace}" and ContainerName == "orders" | where LogMessage has_any ("SQL report failed", "Failed to commit order to SQL", "Failed to read orders from SQL", "catalog_dependency") | summarize Failures=count() | where Failures > 10'
+  }
+  {
     name: 'pod-crashloop'
     description: 'Containers in ${appNamespace} are in CrashLoopBackOff or cannot pull their image'
     severity: 1
@@ -277,3 +387,8 @@ output acrLoginServer string = acr.properties.loginServer
 output appInsightsConnectionString string = appInsights.properties.ConnectionString
 output appInsightsName string = appInsights.name
 output logAnalyticsName string = logAnalytics.name
+output sqlServerFqdn string = sqlServer.properties.fullyQualifiedDomainName
+output sqlServerName string = sqlServer.name
+output sqlDatabaseName string = sqlDatabase.name
+output ordersIdentityClientId string = ordersIdentity.properties.clientId
+output ordersIdentityPrincipalId string = ordersIdentity.properties.principalId

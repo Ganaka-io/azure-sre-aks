@@ -18,7 +18,18 @@ Kubernetes object changes:
   image-pull   catalog image tag that doesn't exist        -> pod-crashloop (ImagePullBackOff), pods-not-running
   pending      orders requests 16 CPUs, can't schedule     -> pods-not-running, failed-requests
   selector     catalog Service selector points nowhere     -> failed-requests
-  redis-down   redis scaled to 0 replicas                  -> failed-requests
+  redis-down   redis scaled to 0 replicas                  -> cache errors, SQL fallback
+
+SQL / application faults (orders-faults ConfigMap, ~1 min propagation):
+  slow-query       non-sargable report and N+1 SQL lookups
+  sql-blocking     report holds inventory lock for 6s, blocks checkout
+  pool-exhaustion  reads hold pooled connections for 5s
+  retry-storm      250ms catalog timeout, 4 attempts, 800ms dependency
+
+Infrastructure recommendation scenarios:
+  availability     one orders replica, no PDB or placement constraints
+  hpa-cap          catalog CPU load with HPA capped at 1 replica
+  cpu-throttle     catalog CPU load with a 20m CPU limit
 EOF
   exit 1
 }
@@ -37,7 +48,38 @@ set_fault() {
   kubectl -n "$NS" patch configmap catalog-faults --type merge -p "{\"data\":{\"$1\":\"$2\"}}"
 }
 
+set_order_fault() {
+  kubectl -n "$NS" patch configmap orders-faults --type merge -p "{\"data\":{\"$1\":\"$2\"}}"
+}
+
+restore_availability() {
+  kubectl -n "$NS" patch deployment orders --type merge -p \
+    '{"spec":{"replicas":2,"template":{"spec":{"topologySpreadConstraints":[{"maxSkew":1,"topologyKey":"kubernetes.io/hostname","whenUnsatisfiable":"ScheduleAnyway","labelSelector":{"matchLabels":{"app":"orders"}}}]}}}}'
+  kubectl -n "$NS" create pdb orders --selector=app=orders --min-available=1 --dry-run=client -o yaml \
+    | kubectl -n "$NS" apply -f -
+}
+
 case "$SCENARIO" in
+  slow-query|sql-blocking|pool-exhaustion)
+    set_order_fault "$SCENARIO" "$(pick true false)" ;;
+  retry-storm)
+    set_order_fault retry-storm "$(pick true false)"
+    set_fault latency-ms "$(pick 800 0)" ;;
+  availability)
+    if on; then
+      kubectl -n "$NS" delete pdb orders --ignore-not-found
+      kubectl -n "$NS" patch deployment orders --type merge -p \
+        '{"spec":{"replicas":1,"template":{"spec":{"topologySpreadConstraints":[]}}}}'
+    else
+      restore_availability
+    fi ;;
+  hpa-cap)
+    kubectl -n "$NS" patch hpa catalog --type merge -p "{\"spec\":{\"maxReplicas\":$(pick 1 3)}}"
+    set_fault cpu-spike "$(pick true false)" ;;
+  cpu-throttle)
+    kubectl -n "$NS" set resources deployment/catalog -c catalog \
+      --requests="cpu=$(pick 20m 100m)" --limits="cpu=$(pick 20m 250m)"
+    set_fault cpu-spike "$(pick true false)" ;;
   latency)    set_fault latency-ms "$(pick 3000 0)" ;;
   oom)        set_fault memory-leak "$(pick true false)" ;;
   cpu)        set_fault cpu-spike "$(pick true false)" ;;
@@ -66,6 +108,11 @@ case "$SCENARIO" in
     kubectl -n "$NS" set image deployment/catalog catalog="$SERVICE_CATALOG_IMAGE_NAME"
     kubectl -n "$NS" patch service catalog --type merge -p '{"spec":{"selector":{"app":"catalog"}}}'
     kubectl -n "$NS" scale deployment/redis --replicas=1
+    kubectl -n "$NS" patch configmap orders-faults --type merge \
+      -p '{"data":{"slow-query":"false","sql-blocking":"false","pool-exhaustion":"false","retry-storm":"false"}}'
+    kubectl -n "$NS" patch hpa catalog --type merge -p '{"spec":{"maxReplicas":3}}'
+    kubectl -n "$NS" set resources deployment/catalog -c catalog --requests=cpu=100m --limits=cpu=250m
+    restore_availability
     # Restart catalog so a leaked-memory process doesn't linger.
     kubectl -n "$NS" rollout restart deployment/catalog
     ;;
@@ -76,3 +123,5 @@ esac
 echo
 kubectl -n "$NS" get pods -o wide
 kubectl -n "$NS" get configmap catalog-faults -o jsonpath='{.data}'; echo
+kubectl -n "$NS" get configmap orders-faults -o jsonpath='{.data}'; echo
+kubectl -n "$NS" get hpa,pdb
