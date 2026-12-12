@@ -71,8 +71,13 @@ def create_order(order: OrderRequest):
                 raise HTTPException(status_code=503, detail="Catalog unavailable")
             # Deliberately no jitter in the retry-storm scenario.
             time.sleep(0.05)
-    # Intentional latent bug for the "code-bug" scenario: a 404 from catalog isn't handled, so unknown products raise KeyError.
-    price = resp.json()["price"]
+    if resp.status_code == 404:
+        raise HTTPException(status_code=404, detail="Product not found")
+    if not 200 <= resp.status_code < 300:
+        logger.error("Catalog returned HTTP %s for product %s", resp.status_code, order.product_id)
+        raise HTTPException(status_code=503, detail="Catalog unavailable")
+    product = resp.json()
+    price = product["price"]
     record = {
         "id": str(uuid.uuid4()),
         "product_id": order.product_id,
@@ -80,7 +85,7 @@ def create_order(order: OrderRequest):
         "total": round(price * order.quantity, 2),
     }
     try:
-        database.save_order(record, resp.json()["name"])
+        database.save_order(record, product["name"])
     except (SQLAlchemyError, AzureError):
         logger.exception("Failed to commit order to SQL")
         raise HTTPException(status_code=503, detail="Order store unavailable")

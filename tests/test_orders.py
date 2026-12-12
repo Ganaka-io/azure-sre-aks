@@ -46,16 +46,53 @@ class OrdersTests(unittest.TestCase):
 
     def product_response(self):
         response = MagicMock()
+        response.status_code = 200
         response.json.return_value = {"id": "sku-002", "name": "Hoodie", "price": 45}
         return response
 
     def test_create_commits_to_sql_and_invalidates_cache(self):
-        with patch.object(orders.requests, "get", return_value=self.product_response()), \
+        response = self.product_response()
+        with patch.object(orders.requests, "get", return_value=response), \
                 patch.object(database, "save_order") as save:
             result = orders.create_order(orders.OrderRequest(product_id="sku-002", quantity=2))
         self.assertEqual(result["total"], 90)
         save.assert_called_once_with(result, "Hoodie")
+        response.json.assert_called_once_with()
         self.store.delete.assert_called_once_with("orders:recent")
+
+    def test_unknown_product_does_not_write_or_invalidate(self):
+        response = MagicMock(status_code=404)
+        response.json.return_value = {"detail": "Product not found"}
+        with patch.object(orders.requests, "get", return_value=response) as get, \
+                patch.object(database, "save_order") as save, self.assertRaises(HTTPException) as error:
+            orders.create_order(orders.OrderRequest(product_id="sku-999", quantity=1))
+        self.assertEqual(error.exception.status_code, 404)
+        get.assert_called_once()
+        response.json.assert_not_called()
+        save.assert_not_called()
+        self.store.delete.assert_not_called()
+
+    def test_bad_catalog_status_is_unavailable_without_side_effects(self):
+        for status in (500, 403):
+            response = MagicMock(status_code=status)
+            with self.subTest(status=status), \
+                    patch.object(orders.requests, "get", return_value=response) as get, \
+                    patch.object(database, "save_order") as save, \
+                    self.assertLogs("contoso", "ERROR"), self.assertRaises(HTTPException) as error:
+                orders.create_order(orders.OrderRequest(product_id="sku-002", quantity=1))
+            self.assertEqual(error.exception.status_code, 503)
+            get.assert_called_once()
+            response.json.assert_not_called()
+            save.assert_not_called()
+            self.store.delete.assert_not_called()
+
+    def test_frontend_forwards_unknown_product_status(self):
+        response = MagicMock(status_code=404)
+        response.json.return_value = {"detail": "Product not found"}
+        with patch.object(frontend.requests, "request", return_value=response):
+            result = frontend.create_order({"product_id": "sku-999", "quantity": 1})
+        self.assertEqual(result.status_code, 404)
+        self.assertEqual(json.loads(result.body), {"detail": "Product not found"})
 
     def test_cache_failure_does_not_fail_committed_checkout(self):
         self.store.delete.side_effect = redis.ConnectionError("cache down")
