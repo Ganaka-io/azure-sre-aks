@@ -9,7 +9,10 @@ hooks:
     run: ./scripts/set-image-tag.sh
   predeploy:
     shell: sh
-    run: ./scripts/set-image-tag.sh
+    run: |
+      set -e
+      ./scripts/set-image-tag.sh
+      bash ./scripts/configure-monitoring.sh
 services:
   catalog:
     project: ./src/catalog

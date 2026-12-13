@@ -14,6 +14,8 @@ if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse
+from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator import Instrumentator
 
 logger = logging.getLogger("contoso")
 logger.setLevel(logging.INFO)
@@ -76,6 +78,10 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="catalog", lifespan=lifespan)
+Instrumentator(
+    registry=CollectorRegistry(),
+    excluded_handlers=["^/metrics$", "^/health$", "^/ready$"],
+).instrument(app).expose(app, include_in_schema=False)
 
 
 def _maybe_delay() -> None:

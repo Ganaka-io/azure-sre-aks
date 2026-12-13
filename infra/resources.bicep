@@ -7,6 +7,55 @@ param principalId string
 
 var appNamespace = 'contoso'
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var monitoringDataReaderRoleId = 'b0d8363b-8ddd-447d-831f-62ca05bff136'
+var metricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
+var grafanaAdminRoleId = '22926164-76b3-42b3-bc55-97df8dab3e41'
+
+resource monitorWorkspace 'Microsoft.Monitor/accounts@2023-04-03' = {
+  name: 'amw-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    publicNetworkAccess: 'Enabled'
+  }
+}
+
+resource grafana 'Microsoft.Dashboard/grafana@2025-08-01' = {
+  name: 'grafana-${resourceToken}'
+  location: location
+  tags: tags
+  identity: { type: 'SystemAssigned' }
+  sku: { name: 'Standard', size: 'X1' }
+  properties: {
+    apiKey: 'Disabled'
+    publicNetworkAccess: 'Enabled'
+    zoneRedundancy: 'Disabled'
+    grafanaIntegrations: {
+      azureMonitorWorkspaceIntegrations: [
+        { azureMonitorWorkspaceResourceId: monitorWorkspace.id }
+      ]
+    }
+  }
+}
+
+resource grafanaReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(monitorWorkspace.id, grafana.id, monitoringDataReaderRoleId)
+  scope: monitorWorkspace
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', monitoringDataReaderRoleId)
+    principalId: grafana.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource grafanaAdmin 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(grafana.id, principalId, grafanaAdminRoleId)
+  scope: grafana
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', grafanaAdminRoleId)
+    principalId: principalId
+  }
+}
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: 'log-${resourceToken}'
@@ -50,6 +99,11 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-02-01' = {
   }
   properties: {
     dnsPrefix: 'aks-${resourceToken}'
+    azureMonitorProfile: {
+      metrics: {
+        enabled: true
+      }
+    }
     oidcIssuerProfile: {
       enabled: true
     }
@@ -212,6 +266,61 @@ resource containerInsightsDcra 'Microsoft.Insights/dataCollectionRuleAssociation
   scope: aks
   properties: {
     dataCollectionRuleId: containerInsightsDcr.id
+  }
+}
+
+resource prometheusDce 'Microsoft.Insights/dataCollectionEndpoints@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  location: location
+  tags: tags
+  kind: 'Linux'
+  properties: {
+    networkAcls: { publicNetworkAccess: 'Enabled' }
+  }
+}
+
+resource prometheusDcr 'Microsoft.Insights/dataCollectionRules@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  location: location
+  tags: tags
+  kind: 'Linux'
+  properties: {
+    dataCollectionEndpointId: prometheusDce.id
+    dataSources: {
+      prometheusForwarder: [
+        {
+          name: 'prometheus'
+          streams: ['Microsoft-PrometheusMetrics']
+          labelIncludeFilter: {}
+        }
+      ]
+    }
+    destinations: {
+      monitoringAccounts: [
+        { name: 'metrics', accountResourceId: monitorWorkspace.id }
+      ]
+    }
+    dataFlows: [
+      { streams: ['Microsoft-PrometheusMetrics'], destinations: ['metrics'] }
+    ]
+  }
+}
+
+resource prometheusDcra 'Microsoft.Insights/dataCollectionRuleAssociations@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  scope: aks
+  properties: {
+    dataCollectionRuleId: prometheusDcr.id
+  }
+}
+
+resource prometheusPublisher 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(prometheusDcr.id, aks.id, metricsPublisherRoleId)
+  scope: prometheusDcr
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', metricsPublisherRoleId)
+    principalId: aks.properties.identityProfile.kubeletidentity.objectId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -392,3 +501,8 @@ output sqlServerName string = sqlServer.name
 output sqlDatabaseName string = sqlDatabase.name
 output ordersIdentityClientId string = ordersIdentity.properties.clientId
 output ordersIdentityPrincipalId string = ordersIdentity.properties.principalId
+output monitorWorkspaceName string = monitorWorkspace.name
+output monitorWorkspaceId string = monitorWorkspace.id
+output prometheusQueryEndpoint string = monitorWorkspace.properties.metrics.prometheusQueryEndpoint
+output grafanaName string = grafana.name
+output grafanaEndpoint string = grafana.properties.endpoint

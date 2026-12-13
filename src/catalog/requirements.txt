@@ -1,3 +1,4 @@
 fastapi>=0.115
 uvicorn>=0.32
 azure-monitor-opentelemetry>=1.6
+prometheus-fastapi-instrumentator>=7.0,<8

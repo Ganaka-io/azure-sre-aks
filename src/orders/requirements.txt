@@ -3,6 +3,7 @@ uvicorn>=0.32
 requests>=2.32
 redis>=5.0
 azure-monitor-opentelemetry>=1.6
+prometheus-fastapi-instrumentator>=7.0,<8
 azure-identity>=1.19
 SQLAlchemy>=2.0,<3
 pyodbc>=5.2,<6

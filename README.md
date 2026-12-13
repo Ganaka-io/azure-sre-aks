@@ -19,6 +19,10 @@ flowchart LR
     OM[[ConfigMap<br/>orders-faults]] -.mounted.-> O
     F & C & O -- OpenTelemetry --> AI[Application Insights]
     AKS[AKS Container Insights<br/>+ audit logs] --> LA[Log Analytics]
+    F & C & O -- /metrics via Azure PodMonitor --> AMA[AMA metrics]
+    AKS -- Node and Kubernetes metrics --> AMA
+    AMA --> AMW[Azure Monitor workspace]
+    AMW --> G[Azure Managed Grafana]
     AI --> LA
     ALERTS[Azure Monitor alerts] --> SRE[Azure SRE Agent]
 ```
@@ -35,6 +39,8 @@ flowchart LR
 - ACR
 - Log Analytics, with Container Insights and the `kube-audit-admin` audit logs
 - Application Insights
+- Azure Monitor workspace for managed Prometheus, with an AKS metrics add-on, DCE/DCR and cluster association
+- Azure Managed Grafana (Standard X1), linked to the metrics workspace with managed-identity Monitoring Data Reader access; the azd principal receives Grafana Admin
 - Azure SQL logical server and S0 database (10 DTUs, 2 GiB), Query Store and SQL diagnostics
 - User-assigned managed identity with a federated credential for the orders service account
 - Eight alert rules:
@@ -73,6 +79,8 @@ PYTHON=.venv/bin/python ./scripts/init-db.sh <your-public-ipv4>
 azd deploy                  # builds images and applies manifests
 ```
 
+The region must support Azure Managed Grafana and Azure Monitor workspaces. Register `Microsoft.Monitor`, `Microsoft.Insights`, `Microsoft.AlertsManagement`, `Microsoft.Dashboard` and `Microsoft.ContainerService` if they are not already registered. Grafana has a standing cost even without traffic; managed Prometheus is billed for ingestion/query usage.
+
 `init-db.sh` runs `pyodbc` locally, so the operator machine needs [Microsoft ODBC Driver 18 for SQL Server](https://learn.microsoft.com/sql/connect/odbc/download-odbc-driver-for-sql-server) (macOS: `brew tap microsoft/mssql-release && HOMEBREW_ACCEPT_EULA=Y brew install msodbcsql18`).
 
 Provision, initialize, then deploy on the **first deployment or upgrade from the Redis-only demo**. The azd principal is the SQL Entra administrator. Run initialization as that principal after signing in with `az login`. AKS egress IPs are allowlisted; the operator's temporary firewall rule is removed even if initialization fails. There is no `AllowAllWindowsAzureIps` rule. If firewall propagation delays initialization, rerun it. Rerun after changing AKS outbound IPs.
@@ -98,6 +106,38 @@ The scripts write a private kubeconfig to `$TMPDIR/sre-aks-demo.kubeconfig`, so 
 ```bash
 export KUBECONFIG=$TMPDIR/sre-aks-demo.kubeconfig
 ```
+
+### Prometheus metrics and Grafana
+
+All three FastAPI services expose `/metrics` on their existing port 8000. Azure `azmonitoring.coreos.com/v1` PodMonitors select each service's pods in `contoso`, scrape the named `http` port every 30 seconds, and add an `app` label. HTTP counters, request/response sizes and latency histograms use route templates rather than product IDs; `/health`, `/ready` and `/metrics` are excluded from HTTP metrics. Existing OpenTelemetry telemetry continues to Application Insights.
+
+Infrastructure enables the managed Prometheus add-on and routes `Microsoft-PrometheusMetrics` through a DCE and DCR to **Azure Monitor workspace**, not Log Analytics. The kubelet identity receives Monitoring Metrics Publisher on that DCR. Before applying service manifests, the `azd deploy` hook waits for the Azure PodMonitor CRD and applies [infra/k8s/ama-metrics-settings-configmap.yaml](infra/k8s/ama-metrics-settings-configmap.yaml) in `kube-system`. The AMA settings retain minimal default ingestion and add CPU throttling and HPA/termination metrics for the lab. Annotation scraping stays disabled to avoid duplicate scrapes. No separate Prometheus server or Prometheus Operator is required.
+
+For an existing lab, rerun `azd provision`, then `azd deploy` after committing service changes (the image-tag hook requires a clean service tree). To reapply only AMA settings, run `bash scripts/configure-monitoring.sh`. AMA can restart for 2-3 minutes after a configuration change; allow several minutes and send load before checking ingestion.
+
+```bash
+export KUBECONFIG="${TMPDIR:-/tmp}/sre-aks-demo.kubeconfig"
+kubectl -n contoso get podmonitors.azmonitoring.coreos.com
+kubectl -n kube-system get pods -l rsName=ama-metrics
+kubectl -n kube-system get configmap ama-metrics-settings-configmap -o yaml
+azd env get-value AZURE_GRAFANA_ENDPOINT
+azd env get-value PROMETHEUS_QUERY_ENDPOINT
+```
+
+Open the Grafana endpoint, sign in as the azd principal, and select the linked managed Prometheus data source in **Explore**. Check these PromQL queries:
+
+```promql
+up{namespace="contoso"}
+sum by (app) (rate(http_requests_total{namespace="contoso"}[5m]))
+sum by (app) (rate(http_requests_total{namespace="contoso",status="5xx"}[5m]))
+sum by (app) (rate(http_request_duration_seconds_sum{namespace="contoso"}[5m]))
+  / sum by (app) (rate(http_request_duration_seconds_count{namespace="contoso"}[5m]))
+sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="contoso"}[5m]))
+  / sum by (pod) (rate(container_cpu_cfs_periods_total{namespace="contoso"}[5m]))
+kube_horizontalpodautoscaler_status_desired_replicas{namespace="contoso"}
+```
+
+An `up` value of 1 confirms a successful scrape; application counters appear after application traffic. To inspect an endpoint directly, run `kubectl -n contoso port-forward deployment/catalog 8001:8000` and, in another terminal, `curl http://localhost:8001/products` followed by `curl http://localhost:8001/metrics`. If metrics are absent in the workspace, check AMA pod logs, the DCR association and publisher role rather than only the application endpoint. Grafana's Monitoring Data Reader access to the workspace and Grafana user access are separate permissions; grant teammates Grafana Viewer/Editor as needed. Built-in AKS dashboards can also require recording rules, which this lab does not provision; the raw PromQL queries above do not.
 
 ## 2. Configure SRE Agent
 
@@ -229,9 +269,11 @@ The orders fault files are `slow-query`, `sql-blocking`, `pool-exhaustion` and `
 ### Validate without Azure
 
 ```bash
-python -m unittest discover -s tests -v
+.venv/bin/python -m pip install -r tests/requirements.txt
+.venv/bin/python -m unittest discover -s tests -v
 bicep build infra/main.bicep --stdout > /dev/null
 bash -n scripts/init-db.sh scripts/scenario.sh scripts/load.sh
+bash -n scripts/configure-monitoring.sh
 ```
 
 The unit tests mock dependencies; they do not contact Azure. [tests/test_sql_integration.py](tests/test_sql_integration.py) additionally executes real T-SQL, checks transactional rollback, measures the bounded pool timeout and proves lock contention/recovery. Run it only against a **disposable, empty SQL Server test database** by setting `TEST_SQL_CONNECTION_STRING`; it creates schema and test rows. The tests do not validate Azure Entra provisioning, Azure firewall propagation or Azure Monitor ingestion. The unit suite can also run inside the orders image with the repository mounted read-only and `--network none`.
