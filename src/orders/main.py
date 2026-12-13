@@ -16,6 +16,8 @@ import requests
 from azure.core.exceptions import AzureError
 from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
+from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator import Instrumentator
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -31,6 +33,12 @@ CATALOG_URL = os.getenv("CATALOG_URL", "http://catalog")
 
 store = redis.Redis(host=REDIS_HOST, port=6379, socket_timeout=2, socket_connect_timeout=2, decode_responses=True)
 app = FastAPI(title="orders")
+Instrumentator(
+    registry=CollectorRegistry(),
+    excluded_handlers=["^/metrics$", "^/health$", "^/ready$"],
+).instrument(
+    app, latency_lowr_buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+).expose(app, include_in_schema=False)
 
 
 class OrderRequest(BaseModel):

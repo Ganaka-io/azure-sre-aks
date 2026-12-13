@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -41,7 +42,14 @@ elif name == "db-python" and any(arg.endswith("database.py") for arg in sys.argv
     sys.exit(int(os.environ.get("BOOTSTRAP_FAIL", "0")))
 elif name == "kubectl" and "create" in sys.argv and "pdb" in sys.argv:
     print('{"apiVersion":"policy/v1","kind":"PodDisruptionBudget","metadata":{"name":"orders"},"spec":{"minAvailable":1,"selector":{"matchLabels":{"app":"orders"}}}}')
+elif name == "kubectl" and sys.argv[1:3] == ["get", "crd"]:
+    if os.environ.get("CRD_FAIL"):
+        print("CRD access denied", file=sys.stderr)
+        sys.exit(1)
+    print("customresourcedefinition.apiextensions.k8s.io/podmonitors.azmonitoring.coreos.com")
 elif name == "kubectl" and "apply" in sys.argv:
+    if "-f" in sys.argv and sys.argv[sys.argv.index("-f") + 1] != "-":
+        sys.exit(int(os.environ.get("APPLY_FAIL", "0")))
     json.load(sys.stdin)
 """)
         stub.chmod(0o755)
@@ -93,6 +101,18 @@ elif name == "kubectl" and "apply" in sys.argv:
             self.assertIn(f"--requests=cpu={request}", resources)
             self.assertIn(f"--limits=cpu={limit}", resources)
 
+    def test_prometheus_scenarios_toggle_catalog_faults_and_reset_clears_all(self):
+        for name, key, values in (("error-rate", "error-percent", ("30", "0")),
+                                  ("scrape-down", "metrics-fail", ("true", "false"))):
+            for state, value in zip(("on", "off"), values):
+                with self.subTest(scenario=name, state=state):
+                    calls = self.run_scenario(name, state)
+                    self.assertEqual(self.patches(calls, "configmap", "catalog-faults"), [{"data": {key: value}}])
+        manifest = (ROOT / "src/catalog/manifests/catalog.tmpl.yaml").read_text().split("---")[0]
+        defaults = dict(re.findall(r'^  ([\w-]+): "([^"]*)"$', manifest, re.M))
+        reset = self.patches(self.run_scenario("reset"), "configmap", "catalog-faults")[0]["data"]
+        self.assertEqual(reset, defaults)
+
     def test_load_bounds_fail_before_any_cloud_tool_is_invoked(self):
         for settings in ({"CONCURRENCY": "17"}, {"CONCURRENCY": "0"}, {"DURATION": "3601"}, {"DURATION": "invalid"}):
             with self.subTest(settings=settings):
@@ -118,6 +138,23 @@ elif name == "kubectl" and "apply" in sys.argv:
             self.assertEqual(len(deletes), 1)
             self.assertTrue(deletes[0][deletes[0].index("-n") + 1].startswith("schema-operator-"))
             self.assertNotIn("0.0.0.0", json.dumps(creates))
+
+    def test_monitoring_hook_waits_for_crd_and_surfaces_failures(self):
+        for settings in ({}, {"CRD_FAIL": "1"}, {"APPLY_FAIL": "1"}):
+            with self.subTest(settings=settings):
+                self.calls.write_text("")
+                result = subprocess.run(["bash", str(ROOT / "scripts/configure-monitoring.sh")],
+                                        env={**self.env, **settings}, capture_output=True, text=True)
+                calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+                self.assertEqual(result.returncode, 1 if settings else 0, result.stderr)
+                if "CRD_FAIL" in settings:
+                    self.assertIn("CRD access denied", result.stderr)
+                    self.assertFalse(any("apply" in call for call in calls))
+                else:
+                    wait = next(i for i, call in enumerate(calls) if "wait" in call)
+                    apply = next(i for i, call in enumerate(calls) if "apply" in call)
+                    self.assertLess(wait, apply)
+                    self.assertIn("infra/k8s/ama-metrics-settings-configmap.yaml", calls[apply])
 
 
 if __name__ == "__main__":

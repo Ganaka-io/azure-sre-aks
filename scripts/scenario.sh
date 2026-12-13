@@ -8,13 +8,15 @@ Usage: $0 <scenario> <on|off>
        $0 reset | status
 
 Runtime faults (catalog-faults ConfigMap, picked up in ~1 min, no restart):
-  latency      catalog adds 3s delay                      -> slow-requests
-  oom          catalog leaks memory until OOMKilled        -> pod-oomkilled, pod-crashloop
-  cpu          catalog burns CPU, HPA scales to max        -> slow-requests (throttling)
-  readiness    catalog readiness probe fails, no endpoints -> failed-requests
+  latency      catalog adds 3s delay                      -> slow-requests, prom-http-latency-p95
+  oom          catalog leaks memory until OOMKilled        -> pod-oomkilled, pod-crashloop, prom-container-restarts
+  cpu          catalog burns CPU, HPA scales to max        -> slow-requests, prom-hpa-maxed
+  readiness    catalog readiness probe fails, no endpoints -> failed-requests, prom-http-error-rate
+  error-rate   catalog fails 30% of product requests (500) -> prom-http-error-rate
+  scrape-down  catalog /metrics returns 503, app healthy   -> prom-scrape-target-down
 
 Kubernetes object changes:
-  crashloop    orders loses REDIS_HOST env, crash on start -> pod-crashloop, failed-requests
+  crashloop    orders loses REDIS_HOST env, crash on start -> pod-crashloop, prom-container-restarts, prom-scrape-target-down
   image-pull   catalog image tag that doesn't exist        -> pod-crashloop (ImagePullBackOff), pods-not-running
   pending      orders requests 16 CPUs, can't schedule     -> pods-not-running, failed-requests
   selector     catalog Service selector points nowhere     -> failed-requests
@@ -28,8 +30,10 @@ SQL / application faults (orders-faults ConfigMap, ~1 min propagation):
 
 Infrastructure recommendation scenarios:
   availability     one orders replica, no PDB or placement constraints
-  hpa-cap          catalog CPU load with HPA capped at 1 replica
-  cpu-throttle     catalog CPU load with a 20m CPU limit
+  hpa-cap          catalog CPU load with HPA capped at 1 replica  -> prom-hpa-maxed
+  cpu-throttle     catalog CPU load with a 20m CPU limit          -> prom-cpu-throttling
+
+Prometheus alerts need traffic for HTTP rates: run ./scripts/load.sh alongside.
 EOF
   exit 1
 }
@@ -84,6 +88,8 @@ case "$SCENARIO" in
   oom)        set_fault memory-leak "$(pick true false)" ;;
   cpu)        set_fault cpu-spike "$(pick true false)" ;;
   readiness)  set_fault readiness-fail "$(pick true false)" ;;
+  error-rate) set_fault error-percent "$(pick 30 0)" ;;
+  scrape-down) set_fault metrics-fail "$(pick true false)" ;;
   crashloop)
     if on; then
       kubectl -n "$NS" set env deployment/orders REDIS_HOST-
@@ -102,7 +108,7 @@ case "$SCENARIO" in
   redis-down) kubectl -n "$NS" scale deployment/redis --replicas="$(pick 0 1)" ;;
   reset)
     kubectl -n "$NS" patch configmap catalog-faults --type merge \
-      -p '{"data":{"latency-ms":"0","memory-leak":"false","cpu-spike":"false","readiness-fail":"false"}}'
+      -p '{"data":{"latency-ms":"0","memory-leak":"false","cpu-spike":"false","readiness-fail":"false","error-percent":"0","metrics-fail":"false"}}'
     kubectl -n "$NS" set env deployment/orders REDIS_HOST=redis
     kubectl -n "$NS" set resources deployment/orders -c orders --requests=cpu=100m --limits=cpu=250m
     kubectl -n "$NS" set image deployment/catalog catalog="$SERVICE_CATALOG_IMAGE_NAME"

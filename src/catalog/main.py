@@ -2,6 +2,7 @@
 
 import logging
 import os
+import random
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -12,8 +13,10 @@ if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
 
     configure_azure_monitor(logger_name="contoso")
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
+from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator import Instrumentator
 
 logger = logging.getLogger("contoso")
 logger.setLevel(logging.INFO)
@@ -76,12 +79,33 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="catalog", lifespan=lifespan)
+Instrumentator(
+    registry=CollectorRegistry(),
+    excluded_handlers=["^/metrics$", "^/health$", "^/ready$"],
+).instrument(
+    app, latency_lowr_buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+).expose(app, include_in_schema=False)
+
+
+@app.middleware("http")
+async def metrics_fault(request: Request, call_next):
+    # Simulates a broken exporter: the app keeps serving traffic but Prometheus scrapes fail.
+    if request.url.path == "/metrics" and flag("metrics-fail"):
+        return PlainTextResponse("metrics exporter unavailable", status_code=503)
+    return await call_next(request)
 
 
 def _maybe_delay() -> None:
     delay = number("latency-ms")
     if delay > 0:
         time.sleep(delay / 1000)
+
+
+def _maybe_fail() -> None:
+    percent = min(max(number("error-percent"), 0), 100)
+    if percent and random.randrange(100) < percent:
+        logger.error("Catalog pricing backend returned an internal error")
+        raise HTTPException(status_code=500, detail="Pricing backend error")
 
 
 @app.get("/health")
@@ -104,18 +128,22 @@ def faults():
         "memory-leak": flag("memory-leak"),
         "cpu-spike": flag("cpu-spike"),
         "readiness-fail": flag("readiness-fail"),
+        "error-percent": number("error-percent"),
+        "metrics-fail": flag("metrics-fail"),
     }
 
 
 @app.get("/products")
 def list_products():
     _maybe_delay()
+    _maybe_fail()
     return list(PRODUCTS.values())
 
 
 @app.get("/products/{product_id}")
 def get_product(product_id: str):
     _maybe_delay()
+    _maybe_fail()
     product = PRODUCTS.get(product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")

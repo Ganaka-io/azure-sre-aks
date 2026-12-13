@@ -50,7 +50,8 @@ spec:
         - name: orders
           image: {{.Env.SERVICE_ORDERS_IMAGE_NAME}}
           ports:
-            - containerPort: 8000
+            - name: http
+              containerPort: 8000
           env:
             - name: OTEL_SERVICE_NAME
               value: orders
@@ -168,3 +169,20 @@ spec:
   ports:
     - port: 6379
       targetPort: 6379
+---
+apiVersion: azmonitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: orders
+spec:
+  labelLimit: 63
+  labelNameLengthLimit: 511
+  labelValueLengthLimit: 1023
+  selector:
+    matchLabels:
+      app: orders
+  podTargetLabels: [app]
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

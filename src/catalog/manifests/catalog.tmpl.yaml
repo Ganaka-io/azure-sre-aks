@@ -9,6 +9,8 @@ data:
   memory-leak: "false"
   cpu-spike: "false"
   readiness-fail: "false"
+  error-percent: "0"
+  metrics-fail: "false"
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -33,7 +35,8 @@ spec:
         - name: catalog
           image: {{.Env.SERVICE_CATALOG_IMAGE_NAME}}
           ports:
-            - containerPort: 8000
+            - name: http
+              containerPort: 8000
           env:
             - name: OTEL_SERVICE_NAME
               value: catalog
@@ -106,3 +109,20 @@ spec:
         target:
           type: Utilization
           averageUtilization: 70
+---
+apiVersion: azmonitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: catalog
+spec:
+  labelLimit: 63
+  labelNameLengthLimit: 511
+  labelValueLengthLimit: 1023
+  selector:
+    matchLabels:
+      app: catalog
+  podTargetLabels: [app]
+  podMetricsEndpoints:
+    - port: http
+      path: /metrics
+      interval: 30s

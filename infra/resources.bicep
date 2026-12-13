@@ -7,6 +7,55 @@ param principalId string
 
 var appNamespace = 'contoso'
 var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+var monitoringDataReaderRoleId = 'b0d8363b-8ddd-447d-831f-62ca05bff136'
+var metricsPublisherRoleId = '3913510d-42f4-4e42-8a64-420c390055eb'
+var grafanaAdminRoleId = '22926164-76b3-42b3-bc55-97df8dab3e41'
+
+resource monitorWorkspace 'Microsoft.Monitor/accounts@2023-04-03' = {
+  name: 'amw-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    publicNetworkAccess: 'Enabled'
+  }
+}
+
+resource grafana 'Microsoft.Dashboard/grafana@2025-08-01' = {
+  name: 'grafana-${resourceToken}'
+  location: location
+  tags: tags
+  identity: { type: 'SystemAssigned' }
+  sku: { name: 'Standard', size: 'X1' }
+  properties: {
+    apiKey: 'Disabled'
+    publicNetworkAccess: 'Enabled'
+    zoneRedundancy: 'Disabled'
+    grafanaIntegrations: {
+      azureMonitorWorkspaceIntegrations: [
+        { azureMonitorWorkspaceResourceId: monitorWorkspace.id }
+      ]
+    }
+  }
+}
+
+resource grafanaReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(monitorWorkspace.id, grafana.id, monitoringDataReaderRoleId)
+  scope: monitorWorkspace
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', monitoringDataReaderRoleId)
+    principalId: grafana.identity.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+resource grafanaAdmin 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(grafana.id, principalId, grafanaAdminRoleId)
+  scope: grafana
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', grafanaAdminRoleId)
+    principalId: principalId
+  }
+}
 
 resource logAnalytics 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   name: 'log-${resourceToken}'
@@ -50,6 +99,11 @@ resource aks 'Microsoft.ContainerService/managedClusters@2024-02-01' = {
   }
   properties: {
     dnsPrefix: 'aks-${resourceToken}'
+    azureMonitorProfile: {
+      metrics: {
+        enabled: true
+      }
+    }
     oidcIssuerProfile: {
       enabled: true
     }
@@ -212,6 +266,61 @@ resource containerInsightsDcra 'Microsoft.Insights/dataCollectionRuleAssociation
   scope: aks
   properties: {
     dataCollectionRuleId: containerInsightsDcr.id
+  }
+}
+
+resource prometheusDce 'Microsoft.Insights/dataCollectionEndpoints@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  location: location
+  tags: tags
+  kind: 'Linux'
+  properties: {
+    networkAcls: { publicNetworkAccess: 'Enabled' }
+  }
+}
+
+resource prometheusDcr 'Microsoft.Insights/dataCollectionRules@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  location: location
+  tags: tags
+  kind: 'Linux'
+  properties: {
+    dataCollectionEndpointId: prometheusDce.id
+    dataSources: {
+      prometheusForwarder: [
+        {
+          name: 'prometheus'
+          streams: ['Microsoft-PrometheusMetrics']
+          labelIncludeFilter: {}
+        }
+      ]
+    }
+    destinations: {
+      monitoringAccounts: [
+        { name: 'metrics', accountResourceId: monitorWorkspace.id }
+      ]
+    }
+    dataFlows: [
+      { streams: ['Microsoft-PrometheusMetrics'], destinations: ['metrics'] }
+    ]
+  }
+}
+
+resource prometheusDcra 'Microsoft.Insights/dataCollectionRuleAssociations@2022-06-01' = {
+  name: 'MSProm-${location}-${aks.name}'
+  scope: aks
+  properties: {
+    dataCollectionRuleId: prometheusDcr.id
+  }
+}
+
+resource prometheusPublisher 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(prometheusDcr.id, aks.id, metricsPublisherRoleId)
+  scope: prometheusDcr
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', metricsPublisherRoleId)
+    principalId: aks.properties.identityProfile.kubeletidentity.objectId
+    principalType: 'ServicePrincipal'
   }
 }
 
@@ -382,6 +491,126 @@ resource logAlertRules 'Microsoft.Insights/scheduledQueryRules@2023-12-01' = [
   }
 ]
 
+// Recording rules run in the Azure Monitor workspace; alerts query the recorded series, so rules stay short.
+var promScopes = [monitorWorkspace.id, aks.id]
+var promResolve = { autoResolved: true, timeToResolve: 'PT10M' }
+
+resource prometheusRecordingRules 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
+  name: 'prom-contoso-recording-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    description: 'Contoso service SLIs recorded from managed Prometheus'
+    scopes: promScopes
+    clusterName: aks.name
+    enabled: true
+    interval: 'PT1M'
+    rules: [
+      {
+        record: 'contoso:http_requests:rate5m'
+        expression: 'sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m]))'
+      }
+      {
+        record: 'contoso:http_errors:rate5m'
+        expression: 'sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m])) or on (cluster, namespace, app) (0 * sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m])))'
+      }
+      {
+        record: 'contoso:http_error_ratio:rate5m'
+        expression: '(sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m])) or on (cluster, namespace, app) (0 * sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m])))) / sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m]))'
+      }
+      {
+        record: 'contoso:http_request_duration_seconds:p95_5m'
+        expression: 'histogram_quantile(0.95, sum by (cluster, namespace, app, le) (rate(http_request_duration_seconds_bucket{namespace="${appNamespace}"}[5m])))'
+      }
+      {
+        record: 'contoso:container_cpu_throttled:ratio_rate5m'
+        expression: 'sum by (cluster, namespace, pod, container) (rate(container_cpu_cfs_throttled_periods_total{namespace="${appNamespace}", container!=""}[5m])) / sum by (cluster, namespace, pod, container) (rate(container_cpu_cfs_periods_total{namespace="${appNamespace}", container!=""}[5m]))'
+      }
+    ]
+  }
+}
+
+resource prometheusAlertRules 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
+  name: 'prom-contoso-alerts-${resourceToken}'
+  location: location
+  tags: tags
+  properties: {
+    description: 'Contoso Prometheus alerts for the SRE Agent'
+    scopes: promScopes
+    clusterName: aks.name
+    enabled: true
+    interval: 'PT1M'
+    rules: [
+      {
+        alert: 'prom-http-error-rate'
+        expression: 'contoso:http_error_ratio:rate5m > 0.05 and on (cluster, namespace, app) contoso:http_requests:rate5m > 0.1'
+        for: 'PT3M'
+        severity: 1
+        annotations: {
+          summary: '{{ $labels.app }} 5xx ratio above 5%'
+          description: '{{ $labels.app }} in {{ $labels.namespace }} returns 5xx for {{ $value | humanizePercentage }} of requests (Prometheus http_requests_total).'
+        }
+        resolveConfiguration: promResolve
+      }
+      {
+        alert: 'prom-http-latency-p95'
+        expression: 'contoso:http_request_duration_seconds:p95_5m > 2'
+        for: 'PT5M'
+        severity: 2
+        annotations: {
+          summary: '{{ $labels.app }} p95 latency above 2s'
+          description: '{{ $labels.app }} p95 request latency is {{ $value | humanizeDuration }} (Prometheus http_request_duration_seconds).'
+        }
+        resolveConfiguration: promResolve
+      }
+      {
+        alert: 'prom-scrape-target-down'
+        expression: 'up{namespace="${appNamespace}"} == 0'
+        for: 'PT5M'
+        severity: 2
+        annotations: {
+          summary: 'Prometheus cannot scrape {{ $labels.pod }}'
+          description: 'The PodMonitor target {{ $labels.pod }} ({{ $labels.app }}) has failed scrapes for 5 minutes. Check whether the container is running and /metrics responds.'
+        }
+        resolveConfiguration: promResolve
+      }
+      {
+        alert: 'prom-container-restarts'
+        expression: 'increase(kube_pod_container_status_restarts_total{namespace="${appNamespace}"}[15m]) > 2'
+        for: 'PT1M'
+        severity: 2
+        annotations: {
+          summary: '{{ $labels.container }} in {{ $labels.pod }} is restarting'
+          description: '{{ $labels.container }} restarted {{ $value }} times in 15 minutes. Check kube_pod_container_status_last_terminated_reason and container logs.'
+        }
+        resolveConfiguration: promResolve
+      }
+      {
+        alert: 'prom-cpu-throttling'
+        expression: 'contoso:container_cpu_throttled:ratio_rate5m > 0.25'
+        for: 'PT10M'
+        severity: 2
+        annotations: {
+          summary: '{{ $labels.container }} in {{ $labels.pod }} is CPU throttled'
+          description: '{{ $value | humanizePercentage }} of CFS periods are throttled. Compare the CPU limit with actual usage before scaling nodes.'
+        }
+        resolveConfiguration: promResolve
+      }
+      {
+        alert: 'prom-hpa-maxed'
+        expression: 'kube_horizontalpodautoscaler_status_current_replicas{namespace="${appNamespace}"} >= on (cluster, namespace, horizontalpodautoscaler) kube_horizontalpodautoscaler_spec_max_replicas{namespace="${appNamespace}"}'
+        for: 'PT10M'
+        severity: 2
+        annotations: {
+          summary: 'HPA {{ $labels.horizontalpodautoscaler }} is at maxReplicas'
+          description: 'HPA {{ $labels.horizontalpodautoscaler }} has run at its replica ceiling for 10 minutes; it cannot add capacity.'
+        }
+        resolveConfiguration: promResolve
+      }
+    ]
+  }
+}
+
 output aksName string = aks.name
 output acrLoginServer string = acr.properties.loginServer
 output appInsightsConnectionString string = appInsights.properties.ConnectionString
@@ -392,3 +621,8 @@ output sqlServerName string = sqlServer.name
 output sqlDatabaseName string = sqlDatabase.name
 output ordersIdentityClientId string = ordersIdentity.properties.clientId
 output ordersIdentityPrincipalId string = ordersIdentity.properties.principalId
+output monitorWorkspaceName string = monitorWorkspace.name
+output monitorWorkspaceId string = monitorWorkspace.id
+output prometheusQueryEndpoint string = monitorWorkspace.properties.metrics.prometheusQueryEndpoint
+output grafanaName string = grafana.name
+output grafanaEndpoint string = grafana.properties.endpoint

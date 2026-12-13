@@ -11,6 +11,8 @@ if os.getenv("APPLICATIONINSIGHTS_CONNECTION_STRING"):
 import requests
 from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
+from prometheus_client import CollectorRegistry
+from prometheus_fastapi_instrumentator import Instrumentator
 
 logger = logging.getLogger("contoso")
 logger.setLevel(logging.INFO)
@@ -20,6 +22,12 @@ CATALOG_URL = os.getenv("CATALOG_URL", "http://catalog")
 ORDERS_URL = os.getenv("ORDERS_URL", "http://orders")
 
 app = FastAPI(title="frontend")
+Instrumentator(
+    registry=CollectorRegistry(),
+    excluded_handlers=["^/metrics$", "^/health$", "^/ready$"],
+).instrument(
+    app, latency_lowr_buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+).expose(app, include_in_schema=False)
 
 
 def _call(method: str, url: str, **kwargs) -> JSONResponse:
