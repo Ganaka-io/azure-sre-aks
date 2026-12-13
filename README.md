@@ -23,6 +23,7 @@ flowchart LR
     AKS -- Node and Kubernetes metrics --> AMA
     AMA --> AMW[Azure Monitor workspace]
     AMW --> G[Azure Managed Grafana]
+    AMW -- recording + alert rules --> ALERTS
     AI --> LA
     ALERTS[Azure Monitor alerts] --> SRE[Azure SRE Agent]
 ```
@@ -43,7 +44,7 @@ flowchart LR
 - Azure Managed Grafana (Standard X1), linked to the metrics workspace with managed-identity Monitoring Data Reader access; the azd principal receives Grafana Admin
 - Azure SQL logical server and S0 database (10 DTUs, 2 GiB), Query Store and SQL diagnostics
 - User-assigned managed identity with a federated credential for the orders service account
-- Eight alert rules:
+- Eight Azure Monitor alert rules, plus Prometheus recording and alert rules (below):
 
 | Alert | Type | Signal |
 | --- | --- | --- |
@@ -55,6 +56,17 @@ flowchart LR
 | `sql-cpu` | SQL metric | Average CPU above 80% in 5 minutes |
 | `sql-workers` | SQL metric | Average worker utilization above 80% in 5 minutes |
 | `orders-dependency-errors` | Log query | More than 10 SQL failures or catalog retry log entries in 10 minutes |
+
+Two Prometheus rule groups run in the Azure Monitor workspace, scoped to the cluster. `prom-contoso-recording-*` records per-service SLIs: `contoso:http_requests:rate5m`, `contoso:http_errors:rate5m`, `contoso:http_error_ratio:rate5m`, `contoso:http_request_duration_seconds:p95_5m` and per-container `contoso:container_cpu_throttled:ratio_rate5m`. `prom-contoso-alerts-*` fires Azure Monitor alerts (Sev1/Sev2, auto-resolving after 10 minutes) that the SRE Agent picks up like any other alert:
+
+| Prometheus alert | Sev | Fires when |
+| --- | --- | --- |
+| `prom-http-error-rate` | 1 | A service's 5xx ratio is above 5% for 3 minutes, with more than 0.1 req/s |
+| `prom-http-latency-p95` | 2 | A service's p95 latency is above 2 seconds for 5 minutes |
+| `prom-scrape-target-down` | 2 | A PodMonitor target in `contoso` has `up == 0` for 5 minutes |
+| `prom-container-restarts` | 2 | A container restarted more than twice in 15 minutes |
+| `prom-cpu-throttling` | 2 | More than 25% of a container's CFS periods are throttled for 10 minutes |
+| `prom-hpa-maxed` | 2 | An HPA has run at `maxReplicas` for 10 minutes |
 
 ## What you need
 
@@ -137,7 +149,7 @@ sum by (pod) (rate(container_cpu_cfs_throttled_periods_total{namespace="contoso"
 kube_horizontalpodautoscaler_status_desired_replicas{namespace="contoso"}
 ```
 
-An `up` value of 1 confirms a successful scrape; application counters appear after application traffic. To inspect an endpoint directly, run `kubectl -n contoso port-forward deployment/catalog 8001:8000` and, in another terminal, `curl http://localhost:8001/products` followed by `curl http://localhost:8001/metrics`. If metrics are absent in the workspace, check AMA pod logs, the DCR association and publisher role rather than only the application endpoint. Grafana's Monitoring Data Reader access to the workspace and Grafana user access are separate permissions; grant teammates Grafana Viewer/Editor as needed. Built-in AKS dashboards can also require recording rules, which this lab does not provision; the raw PromQL queries above do not.
+An `up` value of 1 confirms a successful scrape; application counters appear after application traffic. To inspect an endpoint directly, run `kubectl -n contoso port-forward deployment/catalog 8001:8000` and, in another terminal, `curl http://localhost:8001/products` followed by `curl http://localhost:8001/metrics`. If metrics are absent in the workspace, check AMA pod logs, the DCR association and publisher role rather than only the application endpoint. Grafana's Monitoring Data Reader access to the workspace and Grafana user access are separate permissions; grant teammates Grafana Viewer/Editor as needed. The lab's own recording rules (`contoso:*`) are queryable in Grafana once rules have evaluated for a few minutes. Built-in AKS dashboards rely on the AKS community recording rules, which this lab does not provision; the raw PromQL queries above do not need them.
 
 ## 2. Configure SRE Agent
 
@@ -155,6 +167,10 @@ An `up` value of 1 confirms a successful scrape; application counters appear aft
    for role in "Reader" "Monitoring Reader" "Log Analytics Reader"; do
      az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal --role "$role" --scope $RG_ID
    done
+   # PromQL access to managed Prometheus (Monitoring Reader does not include Prometheus data)
+   AMW_ID=$(azd env get-value AZURE_MONITOR_WORKSPACE_ID)
+   az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
+     --role "Monitoring Data Reader" --scope $AMW_ID
    # kubectl access (local-account cluster, so this credential has full access inside the cluster)
    az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
      --role "Azure Kubernetes Service Cluster User Role" --scope $AKS_ID
@@ -169,28 +185,30 @@ An `up` value of 1 confirms a successful scrape; application counters appear aft
 3. **Incidents** > **Connect an incident platform** > **Azure Monitor**.
 4. **Incidents** > **Triggers & response plans**: create a plan for Sev1 and Sev2 alerts, in **Review** mode.
 5. Optional: create a custom agent called "AKS investigator" with these instructions:
-   > Investigate using Container Insights (KubePodInventory, KubeEvents, ContainerLogV2), AKS audit logs (AKSAuditAdmin), Application Insights, Azure SQL metrics/Query Store diagnostics, and kubectl. Correlate changes with request latency, SQL waits and retry counts. Distinguish application pool exhaustion from SQL worker pressure, CPU throttling from node exhaustion, and a cache outage from data loss. Identify what changed and the probable root cause. Recommend query/transaction/retry fixes before blindly increasing capacity. Do not change resources without approval.
+   > Investigate using Container Insights (KubePodInventory, KubeEvents, ContainerLogV2), managed Prometheus in the Azure Monitor workspace (PromQL on `contoso:*` recording rules, `http_requests_total`, `up`, kube-state-metrics and cAdvisor), AKS audit logs (AKSAuditAdmin), Application Insights, Azure SQL metrics/Query Store diagnostics, and kubectl. Correlate changes with request latency, SQL waits and retry counts. Distinguish application pool exhaustion from SQL worker pressure, CPU throttling from node exhaustion, and a cache outage from data loss. Identify what changed and the probable root cause. Recommend query/transaction/retry fixes before blindly increasing capacity. Do not change resources without approval.
 
 Azure Reader roles do **not** grant SQL data-plane access. This demo exports SQL evidence to Log Analytics (`AzureDiagnostics`) so the agent can investigate without database credentials. For direct Query Store/DMV queries, a database administrator must separately approve network access and suitable Entra database permissions for the agent; S0 has additional DMV permission restrictions. Do not grant the runtime orders identity schema-administrator rights.
 
 ## 3. Run the scenarios
 
-Before each scenario, run `./scripts/scenario.sh reset`. Then switch the scenario on and run `./scripts/load.sh` in another terminal. Alerts depend on sustained traffic crossing their thresholds; not every scenario necessarily raises one. Recommendation-only scenarios can be investigated on demand.
+Before each scenario, run `./scripts/scenario.sh reset`. Then switch the scenario on and run `./scripts/load.sh` in another terminal. Alerts depend on sustained traffic crossing their thresholds; not every scenario necessarily raises one. Recommendation-only scenarios can be investigated on demand. Prometheus alerts add up to a few minutes of scrape, rule-evaluation and `for` delay on top of the 5-minute rate windows.
 
 | # | Scenario | Trigger | Alert | What the agent should find | Fix |
 | --- | --- | --- | --- | --- | --- |
-| 1 | **Slow dependency** | `scenario.sh latency on` | `slow-requests` | App Insights traces show the time is spent in frontend → catalog calls. The ConfigMap `catalog-faults` was patched (audit log). | Revert the ConfigMap |
-| 2 | **OOMKilled** | `scenario.sh oom on` | `pod-oomkilled`, later `pod-crashloop` | catalog memory climbs to its 256Mi limit, gets `OOMKilled` and restarts repeatedly | Short term: raise the limit or restart. Real fix: the leak in `_price_cache` |
-| 3 | **CPU saturation / HPA maxed out** | `scenario.sh cpu on` | `slow-requests` | CPU throttling, HPA at `maxReplicas` 3, latency rising | Raise the CPU limit or `maxReplicas`; find the hot code |
-| 4 | **Readiness probe failing** | `scenario.sh readiness on` | `failed-requests` | catalog pods are Running but not Ready, the `catalog` Service has no endpoints, and frontend logs connection errors | Fix readiness or revert the ConfigMap |
-| 5 | **Bad rollout → CrashLoopBackOff** | `scenario.sh crashloop on` | `pod-crashloop`, `failed-requests` | orders crashes on start with `KeyError: 'REDIS_HOST'`. The audit log shows a `kubectl set env` on the deployment. | `kubectl rollout undo deployment/orders` |
+| 1 | **Slow dependency** | `scenario.sh latency on` | `slow-requests`, `prom-http-latency-p95` | App Insights traces show the time is spent in frontend → catalog calls. The ConfigMap `catalog-faults` was patched (audit log). | Revert the ConfigMap |
+| 2 | **OOMKilled** | `scenario.sh oom on` | `pod-oomkilled`, later `pod-crashloop`, `prom-container-restarts` | catalog memory climbs to its 256Mi limit, gets `OOMKilled` and restarts repeatedly | Short term: raise the limit or restart. Real fix: the leak in `_price_cache` |
+| 3 | **CPU saturation / HPA maxed out** | `scenario.sh cpu on` | `slow-requests`, `prom-hpa-maxed`, possibly `prom-cpu-throttling` | CPU throttling, HPA at `maxReplicas` 3, latency rising | Raise the CPU limit or `maxReplicas`; find the hot code |
+| 4 | **Readiness probe failing** | `scenario.sh readiness on` | `failed-requests`, `prom-http-error-rate` (frontend) | catalog pods are Running but not Ready, the `catalog` Service has no endpoints, and frontend logs connection errors | Fix readiness or revert the ConfigMap |
+| 5 | **Bad rollout → CrashLoopBackOff** | `scenario.sh crashloop on` | `pod-crashloop`, `failed-requests`, `prom-container-restarts`, `prom-scrape-target-down` | orders crashes on start with `KeyError: 'REDIS_HOST'`. The audit log shows a `kubectl set env` on the deployment. | `kubectl rollout undo deployment/orders` |
 | 6 | **ImagePullBackOff (stuck rollout)** | `scenario.sh image-pull on` | `pod-crashloop`, `pods-not-running` | The new catalog pod can't pull tag `does-not-exist`. The old pod still serves traffic, so there's no outage yet. | Roll back the image |
 | 7 | **Pending: insufficient CPU** | `scenario.sh pending on` | `pods-not-running`, `failed-requests` | `FailedScheduling: Insufficient cpu`. orders requests 16 CPUs on 2-vCPU nodes. | Restore the resource requests |
 | 8 | **Service selector mismatch** | `scenario.sh selector on` | `failed-requests` | The `catalog` Service selector is `app=catalog-v2`, which matches no pods. Pods are healthy, but the Service has no endpoints. | Fix the selector |
 | 9 | **Cache dependency down** | `scenario.sh redis-down on` | Not necessarily an error alert | Redis was scaled to 0; cache-error logs and extra latency appear, but checkout persists to SQL and reads fall back to SQL | Restore Redis; verify no order loss rather than assuming a database outage |
 | 10 | **Code bug** | `BAD_ORDERS=1 ./scripts/load.sh` | `failed-requests` | `KeyError: 'price'` in orders `create_order`, because a catalog 404 isn't handled. With GitHub connected, the agent can point to [src/orders/main.py](src/orders/main.py). | Code fix / pull request |
+| 11 | **Error-rate SLO breach** | `scenario.sh error-rate on` | `prom-http-error-rate` (catalog, then frontend) | `contoso:http_error_ratio:rate5m` rises for catalog; catalog logs `Catalog pricing backend returned an internal error`. `catalog-faults` has `error-percent: 30` (audit log). | Revert the ConfigMap |
+| 12 | **Monitoring blind spot** | `scenario.sh scrape-down on` | `prom-scrape-target-down` | `up == 0` for catalog pods while they are Ready and serving traffic; `/metrics` returns 503. The app is healthy; only observability is broken. | Revert `metrics-fail`; don't restart or scale a healthy service |
 
-Scenarios 1–4 change a ConfigMap that is mounted into the catalog pods. The pods pick up the change in about a minute without restarting, the same way a real configuration push works.
+Scenarios 1–4, 11 and 12 change a ConfigMap that is mounted into the catalog pods. The pods pick up the change in about a minute without restarting, the same way a real configuration push works.
 
 ### SQL and real-world application incidents
 
@@ -221,8 +239,8 @@ Use `REPORTS=1 CONCURRENCY=4` for blocking and `CONCURRENCY=4` for retries. Each
 | Scenario | Trigger | Evidence and recommendation |
 | --- | --- | --- |
 | **Availability regression** | `scenario.sh availability on` | Orders is reduced to one replica with no PDB or hostname spread. The agent should recommend restoring all three. This is a risk assessment, not an automatic node-drain fault; no node is drained. |
-| **Autoscaler cannot help** | `scenario.sh hpa-cap on` | Catalog CPU load is enabled but HPA is capped at 1. Inspect HPA conditions, desired replicas, limits and node capacity before restoring `maxReplicas=3`. |
-| **CPU throttling** | `scenario.sh cpu-throttle on` | Catalog is capped at 20m CPU under load. Inspect container CPU limits/throttling rather than scaling AKS nodes first. Restore 100m request / 250m limit and remove the hot loop. |
+| **Autoscaler cannot help** | `scenario.sh hpa-cap on` | Raises `prom-hpa-maxed` after 10 minutes. Catalog CPU load is enabled but HPA is capped at 1. Inspect HPA conditions, desired replicas, limits and node capacity before restoring `maxReplicas=3`. |
+| **CPU throttling** | `scenario.sh cpu-throttle on` | Raises `prom-cpu-throttling` after 10 minutes. Catalog is capped at 20m CPU under load. Inspect container CPU limits/throttling rather than scaling AKS nodes first. Restore 100m request / 250m limit and remove the hot loop. |
 
 Each added scenario supports `off`. `reset` restores both fault ConfigMaps, HPA ceiling, CPU settings, orders replicas/PDB/spread, Redis, service selector and catalog image. Runtime flags can take about a minute to propagate; an in-flight SQL wait finishes within its bounded delay/timeout. Reset does **not** remove seeded or real orders, undo arbitrary external changes, or repair unrelated infrastructure.
 

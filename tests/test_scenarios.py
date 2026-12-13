@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -99,6 +100,18 @@ elif name == "kubectl" and "apply" in sys.argv:
             resources = next(call for call in calls if "resources" in call)
             self.assertIn(f"--requests=cpu={request}", resources)
             self.assertIn(f"--limits=cpu={limit}", resources)
+
+    def test_prometheus_scenarios_toggle_catalog_faults_and_reset_clears_all(self):
+        for name, key, values in (("error-rate", "error-percent", ("30", "0")),
+                                  ("scrape-down", "metrics-fail", ("true", "false"))):
+            for state, value in zip(("on", "off"), values):
+                with self.subTest(scenario=name, state=state):
+                    calls = self.run_scenario(name, state)
+                    self.assertEqual(self.patches(calls, "configmap", "catalog-faults"), [{"data": {key: value}}])
+        manifest = (ROOT / "src/catalog/manifests/catalog.tmpl.yaml").read_text().split("---")[0]
+        defaults = dict(re.findall(r'^  ([\w-]+): "([^"]*)"$', manifest, re.M))
+        reset = self.patches(self.run_scenario("reset"), "configmap", "catalog-faults")[0]["data"]
+        self.assertEqual(reset, defaults)
 
     def test_load_bounds_fail_before_any_cloud_tool_is_invoked(self):
         for settings in ({"CONCURRENCY": "17"}, {"CONCURRENCY": "0"}, {"DURATION": "3601"}, {"DURATION": "invalid"}):

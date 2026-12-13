@@ -25,7 +25,9 @@ app = FastAPI(title="frontend")
 Instrumentator(
     registry=CollectorRegistry(),
     excluded_handlers=["^/metrics$", "^/health$", "^/ready$"],
-).instrument(app).expose(app, include_in_schema=False)
+).instrument(
+    app, latency_lowr_buckets=(0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10)
+).expose(app, include_in_schema=False)
 
 
 def _call(method: str, url: str, **kwargs) -> JSONResponse:

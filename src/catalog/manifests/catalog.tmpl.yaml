@@ -9,6 +9,8 @@ data:
   memory-leak: "false"
   cpu-spike: "false"
   readiness-fail: "false"
+  error-percent: "0"
+  metrics-fail: "false"
 ---
 apiVersion: apps/v1
 kind: Deployment

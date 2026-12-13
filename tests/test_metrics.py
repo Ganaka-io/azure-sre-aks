@@ -1,6 +1,7 @@
 import importlib.util
 from pathlib import Path
 import re
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -62,6 +63,22 @@ class MetricsTests(unittest.TestCase):
             self.assertEqual(client.get("/api/products").status_code, 502)
         self.assertTrue(any(s.name == "http_requests_total" and s.labels["status"] == "5xx"
                             and s.value >= 1 for s in self.samples(client)))
+
+    def test_catalog_faults_drive_error_ratio_and_scrape_failures(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(catalog, "FAULTS_DIR", Path(directory)), \
+                patch.object(catalog, "_maybe_delay"):
+            client = TestClient(catalog.app)
+            (Path(directory) / "error-percent").write_text("100")
+            with self.assertLogs("contoso", "ERROR"):
+                self.assertEqual(client.get("/products").status_code, 500)
+            self.assertTrue(any(s.name == "http_requests_total" and s.labels["handler"] == "/products"
+                                and s.labels["status"] == "5xx" for s in self.samples(client)))
+            (Path(directory) / "error-percent").write_text("0")
+            (Path(directory) / "metrics-fail").write_text("true")
+            self.assertEqual(client.get("/metrics").status_code, 503)
+            self.assertEqual(client.get("/products").status_code, 200)
+            (Path(directory) / "metrics-fail").write_text("false")
+            self.assertEqual(client.get("/metrics").status_code, 200)
 
     def test_podmonitors_select_only_their_service_and_named_port(self):
         for service in ("catalog", "orders", "frontend"):
