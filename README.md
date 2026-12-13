@@ -153,39 +153,160 @@ An `up` value of 1 confirms a successful scrape; application counters appear aft
 
 ## 2. Configure SRE Agent
 
-1. In the [SRE Agent portal](https://sre.azure.com/), add `rg-sre-aks` to the agent's managed resources.
-2. Grant the agent's managed identity access to the cluster and the resource group:
+Do these steps in the [SRE Agent portal](https://sre.azure.com/) after `azd provision` and `azd deploy`. You need **SRE Agent Administrator** on the agent to manage connectors and resource scopes, and **Owner** or **User Access Administrator** on `rg-sre-aks` so the portal can assign roles to the agent's managed identity. Menu names follow the current portal (**Build + setup**); some preview features can move.
 
-   ```bash
-   az account set --subscription $(azd env get-value AZURE_SUBSCRIPTION_ID)
-   AGENT_PID=<agent user-assigned identity principal id>
-   RG_ID=$(az group show -n rg-sre-aks --query id -o tsv)
-   AKS_ID=$(az aks show -g rg-sre-aks -n $(azd env get-value AZURE_AKS_CLUSTER_NAME) --query id -o tsv)
-   ACR_ID=$(az acr show -n $(azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT | cut -d. -f1) --query id -o tsv)
+| Step | What it gives the agent |
+| --- | --- |
+| [2.1 Resource group](#21-add-the-resource-group) | Azure resources, metrics, AKS and kubectl |
+| [2.2 Extra roles](#22-grant-the-extra-roles) | Prometheus data, Grafana, ACR tags |
+| [2.3 GitHub](#23-connect-the-github-repository) | Code-level root cause, `file:line` references and PRs |
+| [2.4 Knowledge](#24-add-the-knowledge-base) | The lab's runbook and team conventions |
+| [2.5 App Insights and Log Analytics](#25-connect-application-insights-and-log-analytics) | Traces, exceptions, Container Insights, audit and SQL logs |
+| [2.6 Grafana and Prometheus](#26-connect-azure-managed-grafana-and-prometheus) | PromQL on the `contoso:*` rules, Grafana dashboards |
+| [2.7 Incidents](#27-connect-azure-monitor-incidents) | Starts investigations from Azure Monitor and Prometheus alerts |
+| [2.8 Custom agent](#28-optional-aks-investigator-custom-agent) | A focused investigator |
+| [2.9 Live reports](#29-create-live-reports) | Refreshable operational dashboards |
 
-   # read: resources, metrics, logs
-   for role in "Reader" "Monitoring Reader" "Log Analytics Reader"; do
-     az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal --role "$role" --scope $RG_ID
-   done
-   # PromQL access to managed Prometheus (Monitoring Reader does not include Prometheus data)
-   AMW_ID=$(azd env get-value AZURE_MONITOR_WORKSPACE_ID)
-   az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
-     --role "Monitoring Data Reader" --scope $AMW_ID
-   # kubectl access (local-account cluster, so this credential has full access inside the cluster)
-   az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
-     --role "Azure Kubernetes Service Cluster User Role" --scope $AKS_ID
-   # registry content: list repositories/tags to confirm a missing image tag (image-pull scenario)
-   az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
-     --role "AcrPull" --scope $ACR_ID
-   ```
+### 2.1 Add the resource group
 
-   `AGENT_PID` is the **principal (object) ID**, not the client ID. To find it: `az resource list --resource-type Microsoft.App/agents --query "[].identity.userAssignedIdentities" -o json`. **Reader** on the resource group shows the registry resource but not its repositories or tags, so the agent also needs **AcrPull** to tell an `ImagePullBackOff` caused by a missing tag apart from an authentication or network problem. AcrPull is read-only: it can't push or delete images.
+1. Select your agent, then **Build + setup** > **Context** > **Managed resources**.
+2. Select **Add resource group**, search for `rg-sre-aks` (or `azd env get-value RESOURCE_GROUP`), select it and select **Save**.
+3. Keep the permission level at **Reader**. Change it to **Privileged** only when you want the agent to apply approved fixes.
+4. Verify in a new chat: *"What Azure resources can you see in rg-sre-aks?"* The answer should list the AKS cluster, ACR, SQL, Application Insights, Log Analytics, the Azure Monitor workspace and Grafana.
 
-   Use **Contributor** on the resource group instead of Reader if you want the agent to apply fixes. Keep the response plan in **Review** mode so you approve each change.
-3. **Incidents** > **Connect an incident platform** > **Azure Monitor**.
-4. **Incidents** > **Triggers & response plans**: create a plan for Sev1 and Sev2 alerts, in **Review** mode.
-5. Optional: create a custom agent called "AKS investigator" with these instructions:
-   > Investigate using Container Insights (KubePodInventory, KubeEvents, ContainerLogV2), managed Prometheus in the Azure Monitor workspace (PromQL on `contoso:*` recording rules, `http_requests_total`, `up`, kube-state-metrics and cAdvisor), AKS audit logs (AKSAuditAdmin), Application Insights, Azure SQL metrics/Query Store diagnostics, and kubectl. Correlate changes with request latency, SQL waits and retry counts. Distinguish application pool exhaustion from SQL worker pressure, CPU throttling from node exhaustion, and a cache outage from data loss. Identify what changed and the probable root cause. Recommend query/transaction/retry fixes before blindly increasing capacity. Do not change resources without approval.
+### 2.2 Grant the extra roles
+
+Managed resources grant the usual read roles. Run the following for the access they don't cover: Prometheus data, Grafana, kubectl and registry tags. Re-running an existing assignment is harmless.
+
+```bash
+az account set --subscription $(azd env get-value AZURE_SUBSCRIPTION_ID)
+AGENT_PID=<agent user-assigned identity principal id>
+RG_ID=$(az group show -n rg-sre-aks --query id -o tsv)
+AKS_ID=$(az aks show -g rg-sre-aks -n $(azd env get-value AZURE_AKS_CLUSTER_NAME) --query id -o tsv)
+ACR_ID=$(az acr show -n $(azd env get-value AZURE_CONTAINER_REGISTRY_ENDPOINT | cut -d. -f1) --query id -o tsv)
+AMW_ID=$(azd env get-value AZURE_MONITOR_WORKSPACE_ID)
+GRAFANA_ID=$(az grafana show -g rg-sre-aks -n $(azd env get-value AZURE_GRAFANA_NAME) --query id -o tsv)
+
+assign() {
+  az role assignment create --assignee-object-id $AGENT_PID --assignee-principal-type ServicePrincipal \
+    --role "$1" --scope "$2" -o none
+}
+# read: resources, metrics, logs
+for role in "Reader" "Monitoring Reader" "Log Analytics Reader"; do assign "$role" $RG_ID; done
+# PromQL on managed Prometheus (Monitoring Reader does not include Prometheus data)
+assign "Monitoring Data Reader" $AMW_ID
+# Grafana dashboards and the Grafana MCP endpoint; use "Grafana Editor" to let the agent create dashboards
+assign "Grafana Viewer" $GRAFANA_ID
+# kubectl access (local-account cluster, so this credential has full access inside the cluster)
+assign "Azure Kubernetes Service Cluster User Role" $AKS_ID
+# registry content: list repositories/tags to confirm a missing image tag (image-pull scenario)
+assign "AcrPull" $ACR_ID
+```
+
+`AGENT_PID` is the **principal (object) ID**, not the client ID. Find it in the agent's **Settings** > **General** > **Managed identity** link, or run `az resource list --resource-type Microsoft.App/agents --query "[].identity.userAssignedIdentities" -o json`. **Reader** on the resource group shows the registry resource but not its repositories or tags, so the agent also needs **AcrPull** to tell an `ImagePullBackOff` caused by a missing tag apart from an authentication or network problem. AcrPull is read-only: it can't push or delete images.
+
+Use **Contributor** on the resource group instead of Reader if you want the agent to apply fixes. Keep the response plan in **Review** mode so you approve each change.
+
+### 2.3 Connect the GitHub repository
+
+1. Go to **Build + setup** > **Context** > **Code access**, select the **GitHub** tab and select **Add repository**.
+2. Enter the repository URL, for example `https://github.com/Ganaka-io/azure-sre-aks` (use your fork if you have one).
+3. Choose **OAuth** (sign in with GitHub), a **Personal access token** with read access to the repository, or your organization's **GitHub App**. If no sign-in window appears, allow pop-ups from `sre.azure.com`.
+4. Select **Next**, confirm the repository, set the display name `contoso-orders-aks` and add a description such as *"Contoso Orders on AKS: frontend, catalog, orders (FastAPI), Bicep infra and fault scenarios"*. Select **Save**.
+5. Verify: *"What does the contoso-orders-aks repository do, and which services does it contain?"* The answer should cite files such as [src/orders/main.py](src/orders/main.py) and [infra/resources.bicep](infra/resources.bicep).
+
+With code connected, the agent can trace scenario 10 (`KeyError: 'price'`) to a line in `create_order`, and, in **Review** mode, open a pull request from a branch you've already pushed: *"Create a PR in https://github.com/Ganaka-io/azure-sre-aks from fix/price-keyerror to main titled 'Handle missing catalog product'"*.
+
+### 2.4 Add the knowledge base
+
+1. Go to **Build + setup** > **Context** > **Knowledge sources** and select **Add file**.
+2. Upload [knowledge/contoso-aks-runbook.md](knowledge/contoso-aks-runbook.md). It lists the services, where each signal lives, every alert with its first checks, and the safe fix for each scenario. You can also drag in the whole `knowledge/` folder.
+3. Wait until the file shows **Indexed**.
+4. Verify: *"What does our runbook say to check first for prom-scrape-target-down?"* The answer should say to confirm the pods are Ready and serving traffic before restarting anything.
+
+After you resolve a scenario, have the agent capture it: *"Create a runbook from the steps we just followed for the catalog error-rate incident and save it to Knowledge settings as catalog-error-rate.md."* Saving under the same file name replaces the earlier version.
+
+### 2.5 Connect Application Insights and Log Analytics
+
+The agent can already query both through its managed identity. Connectors give it persistent context about these specific resources and their MCP query tools, which [live reports](#29-create-live-reports) use.
+
+1. Go to **Build + setup** > **Extensions** > **Connectors** > **Add connector** > **Telemetry** tab.
+2. Select **Application Insights**, pick `$(azd env get-value APPLICATIONINSIGHTS_NAME)` from the resource picker, choose the agent's **Managed identity**, enable the read/query tools as **Allow**, and save.
+3. Add another connector: **Log Analytics Workspace**, pick `$(azd env get-value LOG_ANALYTICS_WORKSPACE_NAME)`, use the same managed identity, set the query tools to **Allow**, and save.
+4. Verify:
+   - *"Using Application Insights, show failed requests and exceptions for the last hour, grouped by cloud_RoleName."*
+   - *"Using Log Analytics, list containers in the contoso namespace with restarts in KubePodInventory over the last 24 hours, and the latest kubectl changes from AKSAuditAdmin."*
+
+Log Analytics holds Container Insights (`KubePodInventory`, `KubeEvents`, `ContainerLogV2`), AKS audit logs (`AKSAuditAdmin`) and SQL diagnostics (`AzureDiagnostics`). If a query returns *Forbidden*, check the **Log Analytics Reader** and **Monitoring Reader** assignments from 2.2.
+
+### 2.6 Connect Azure Managed Grafana and Prometheus
+
+The agent reads managed Prometheus through Grafana. The Grafana workspace has a built-in MCP endpoint whose tools include `amgmcp_prometheus_query`, `amgmcp_prometheus_list_metric_names`, `amgmcp_prometheus_query_histogram`, `amgmcp_dashboard_search` and Application Insights/Azure Monitor queries. The lab's Grafana already has the Azure Monitor workspace as a Prometheus data source, through its own managed identity.
+
+1. Go to **Connectors** > **Add connector** and select **Azure Managed Grafana**. Select the workspace `$(azd env get-value AZURE_GRAFANA_NAME)` and the agent's managed identity. This identity needs the **Grafana Viewer** role from 2.2.
+
+   If that connector isn't offered in your tenant, add an **MCP** connector instead: transport **Streamable-HTTP**, URL `$(azd env get-value AZURE_GRAFANA_ENDPOINT)/api/azure-mcp`, Microsoft Entra / managed-identity authentication.
+2. Enable the Prometheus, dashboard and data source tools as **Allow**. Leave `amgmcp_dashboard_update` and `amgmcp_alert_update` on **Ask** (or disabled) so the agent can't change Grafana without approval.
+3. Optional, from the Grafana side: in the Azure portal, open the Grafana resource > **Integrations** > **Azure SRE Agent (Preview)**, select your agent and select **Save**. Users with **SRE Agent Standard User** on the agent can then open it from a dashboard toolbar.
+4. Verify:
+   - *"Using Grafana, run the PromQL `sum by (app) (contoso:http_requests:rate5m)` for the last 30 minutes."*
+   - *"Which Prometheus targets in namespace contoso are down, and what is the p95 latency per app from contoso:http_request_duration_seconds:p95_5m?"*
+
+Prometheus alerts from [the rule groups](#architecture) arrive as Azure Monitor alerts (2.7). The agent then uses these tools to query the same series the rule evaluated.
+
+### 2.7 Connect Azure Monitor incidents
+
+1. **Incidents** > **Connect an incident platform** > **Azure Monitor**. Alerts from managed resource groups, including the `prom-*` Prometheus alerts, flow to the agent.
+2. **Incidents** > **Triggers & response plans**: create a plan for **Sev1 and Sev2** alerts, in **Review** mode. All Prometheus alerts in this lab are Sev1/Sev2 so this plan matches them.
+
+### 2.8 Optional: AKS investigator custom agent
+
+Create a custom agent called "AKS investigator" in the agent builder (**Build + setup**). Under **Tools**, add the Application Insights, Log Analytics and Grafana connector tools. Use these instructions:
+
+> Investigate using Container Insights (KubePodInventory, KubeEvents, ContainerLogV2), managed Prometheus in the Azure Monitor workspace (PromQL on `contoso:*` recording rules, `http_requests_total`, `up`, kube-state-metrics and cAdvisor), AKS audit logs (AKSAuditAdmin), Application Insights, Azure SQL metrics/Query Store diagnostics, and kubectl. Follow the Contoso AKS runbook in Knowledge settings and cite code from the contoso-orders-aks repository. Correlate changes with request latency, SQL waits and retry counts. Distinguish application pool exhaustion from SQL worker pressure, CPU throttling from node exhaustion, a broken metrics exporter from an unhealthy service, and a cache outage from data loss. Identify what changed and the probable root cause. Recommend query/transaction/retry fixes before blindly increasing capacity. Do not change resources without approval.
+
+### 2.9 Create live reports
+
+Live reports (preview) are saved dashboards that the agent builds from its connectors. Reloading a report only re-runs the connector queries; creating or editing one, or a model-written summary section, uses active-flow AAUs. Reports can only use connectors you've already added (2.5 and 2.6).
+
+1. Select **Live Reports** > **+ New report**.
+2. Paste one of the prompts below, answer the agent's follow-up questions, and review the tools it will use. Approve read-only tools only.
+3. When it's saved, open the tile and select **Reload** for fresh data (results can be cached for up to five minutes). Use **Open authoring thread** to change it, and **Copy link to report** to share it with users who have an SRE Agent role.
+
+**Contoso service health (Prometheus via Grafana):**
+
+```text
+Build a Live Report called "Contoso Service Health" from my Azure Managed Grafana
+connector. Cover the last 3 hours with a time-range selector. Using PromQL, show
+per-app request rate (sum by (app) (contoso:http_requests:rate5m)), 5xx ratio
+(contoso:http_error_ratio:rate5m) and p95 latency
+(contoso:http_request_duration_seconds:p95_5m) as trend charts. Add a status
+tile per app that is red when the 5xx ratio is above 5% or p95 is above 2s.
+Add a table of scrape targets from up{namespace="contoso"}, CPU throttling from
+contoso:container_cpu_throttled:ratio_rate5m, and HPA current versus max replicas.
+```
+
+**Contoso incidents and Kubernetes changes (App Insights + Log Analytics):**
+
+```text
+Build a Live Report called "Contoso Incidents and Changes" for the last 24 hours.
+From Application Insights, show failed requests and exceptions by cloud_RoleName
+and the top 10 exception types. From Log Analytics, show container restarts and
+OOMKilled or CrashLoopBackOff reasons from KubePodInventory in namespace contoso,
+Warning events from KubeEvents, and a table of kubectl patch/update/delete
+operations on contoso resources from AKSAuditAdmin with user, verb and object.
+```
+
+**Orders SQL health:**
+
+```text
+Build a Live Report called "Orders SQL Health" for the last 6 hours from my
+Log Analytics connector. Using AzureDiagnostics for the orders database, show
+CPU and worker percentage trends, blocking and timeout events, and the top
+queries by duration from Query Store runtime statistics. Include a sortable table.
+```
+
+Run a scenario from [section 3](#3-run-the-scenarios) with `./scripts/load.sh`, then reload a report to watch the signal change, for example `scenario.sh error-rate on` for the error-ratio tile.
 
 Azure Reader roles do **not** grant SQL data-plane access. This demo exports SQL evidence to Log Analytics (`AzureDiagnostics`) so the agent can investigate without database credentials. For direct Query Store/DMV queries, a database administrator must separately approve network access and suitable Entra database permissions for the agent; S0 has additional DMV permission restrictions. Do not grant the runtime orders identity schema-administrator rights.
 
