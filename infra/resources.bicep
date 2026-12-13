@@ -512,11 +512,11 @@ resource prometheusRecordingRules 'Microsoft.AlertsManagement/prometheusRuleGrou
       }
       {
         record: 'contoso:http_errors:rate5m'
-        expression: 'sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m]))'
+        expression: 'sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m])) or on (cluster, namespace, app) (0 * sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m])))'
       }
       {
         record: 'contoso:http_error_ratio:rate5m'
-        expression: 'sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m])) / sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m]))'
+        expression: '(sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}", status="5xx"}[5m])) or on (cluster, namespace, app) (0 * sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m])))) / sum by (cluster, namespace, app) (rate(http_requests_total{namespace="${appNamespace}"}[5m]))'
       }
       {
         record: 'contoso:http_request_duration_seconds:p95_5m'
